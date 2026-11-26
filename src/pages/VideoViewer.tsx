@@ -2,7 +2,7 @@
 // frame, edit it with a prompt, trim it (saved as a new clip), upscale, download or delete it.
 // The prompt box stays below, so Extend and Edit video are written right here.
 import { useEffect, useRef, useState } from 'react'
-import { clipSeconds, clock, posterUrl, timeAgo, type Job, type Params } from '../api.ts'
+import { clipSeconds, clock, downloadName, posterUrl, timeAgo, type Job, type Params } from '../api.ts'
 
 type Asset = Job['assets'][number]
 type Props = {
@@ -108,7 +108,7 @@ export function VideoViewer({ job, notice, related, source, onOpen, onBack, onTr
         <div className="spacer" />
         {asset && <button className={`btn sm secondary favorite-btn${asset.favorite ? ' on' : ''}`} aria-pressed={asset.favorite}
           onClick={() => onFavorite(asset.id, !asset.favorite)}>{asset.favorite ? '★ Favorite' : '☆ Favorite'}</button>}
-        {asset && <a className="btn sm secondary" href={asset.url} download>↓ Download</a>}
+        {asset && <a className="btn sm secondary" href={asset.url} download={downloadName(asset)}>↓ Download</a>}
       </div>
 
       <div className="clip-body">

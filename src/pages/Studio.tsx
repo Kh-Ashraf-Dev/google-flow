@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement, ReactNode } from 'react'
 import { studioPath, type AppProps, type StudioView } from '../App.tsx'
-import { api, ApiError, clipSeconds, clock, fmt, posterUrl, timeAgo, uploadStudioImage, type Character, type Check, type Collection, type Job, type Params, type ImageUpscaleSize, type PickedImage, type Project, upscaleLabel, type ReuseInputs, type Scene, type Source } from '../api.ts'
+import { api, ApiError, clipSeconds, clock, downloadName, fmt, posterUrl, timeAgo, uploadStudioImage, type Character, type Check, type Collection, type Job, type Params, type ImageUpscaleSize, type PickedImage, type Project, upscaleLabel, type ReuseInputs, type Scene, type Source } from '../api.ts'
 import { SceneBuilder } from './Scene.tsx'
 import { CropImage } from './CropImage.tsx'
+import { ImageLightbox } from './ImageLightbox.tsx'
 import { AssetPicker, ASSET_CATEGORIES } from './AssetPicker.tsx'
 import { CharacterEditor, CharacterList } from './Characters.tsx'
 import { VideoViewer } from './VideoViewer.tsx'
@@ -38,18 +39,34 @@ function removeAsset(jobs: Job[], assetId: number) {
 // The editing model, chosen when "Edit video" is picked with a model that can't edit.
 const EDIT_MODEL = 'omni-flash-1.2'
 const UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp']
-// One Generate makes one video (×N makes more takes of it), so a video uses at most 3 images:
-// a start image, a start and an end image, or up to 3 ingredients.
-const MAX_VIDEO_IMAGES = 3
+// One Generate makes one video (×N makes more takes of it): a start image, a start and an end
+// image, or Ingredients, as many as the model takes (caps.maxReferences: 10 on Omni 1.2, 7 on
+// Omni 1.1, 3 on Veo 3.1).
+const DEFAULT_MAX_REFERENCES = 3
+// Models to switch to when the Ingredients are more than the chosen model takes, in order.
+const REFERENCE_MODELS = ['omni-flash-1.2', 'omni-flash', 'veo-3.1']
 // Set while an image or video from the gallery is dragged, so dropping it on the prompt adds
 // that item instead of uploading a copy.
 const ASSET_DRAG_TYPE = 'application/x-studio-asset'
+// Starts dragging gallery items. Several show as one "N images" chip under the pointer.
+function startAssetDrag(event: DragEvent, data: string) {
+  event.dataTransfer.setData(ASSET_DRAG_TYPE, data)
+  event.dataTransfer.effectAllowed = 'copy'
+  const count = data.startsWith('[') ? (JSON.parse(data) as unknown[]).length : 1
+  if (count < 2) return
+  const chip = document.createElement('div')
+  chip.className = 'drag-count'
+  chip.textContent = `${count} images`
+  document.body.appendChild(chip)
+  event.dataTransfer.setDragImage(chip, 16, 16)
+  setTimeout(() => chip.remove())
+}
 type ImageRole = 'start' | 'end' | 'ingredient'
 const ROLE_LABEL: Record<ImageRole, string> = { start: 'Start', end: 'End', ingredient: 'Ingredient' }
 const ROLE_HELP: Record<ImageRole, string> = {
   start: 'The video starts on this image',
   end: 'The video ends on this image (with two images)',
-  ingredient: 'Use this image as a reference in the video (up to 3 images)',
+  ingredient: 'Use this image as a reference in the video (up to 10 on Omni 1.2, 7 on Omni 1.1, 3 on Veo 3.1)',
 }
 const canEditVideo = (modelKey: string) => modelKey.startsWith('omni-')
 
@@ -240,6 +257,12 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const [source, setSource] = useState<Source | null>(null)
   const [editImages, setEditImages] = useState<SelectedImage[]>([])
   const [cropImage, setCropImage] = useState<SelectedImage | null>(null)
+  // The image open in the lightbox, by asset id.
+  const [lightboxId, setLightboxId] = useState<number | null>(null)
+  // Images picked in the gallery (the tick, Ctrl/⌘-click, Shift-click for a range) to drag into
+  // the prompt or add together.
+  const [picked, setPicked] = useState<PickedImage[]>([])
+  const lastPicked = useRef<number | null>(null)
   const [uploading, setUploading] = useState(false)
   const [upscaling, setUpscaling] = useState<number | null>(null)
   const [images, setImages] = useState<SelectedImage[]>([])
@@ -247,6 +270,10 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const [chosenImageMode, setImageMode] = useState<ImageMode>('frames')
   const chosenCharacters = promptCharacters.flatMap((id) => characters.filter((item) => item.id === id))
   const characterImages = chosenCharacters.reduce((sum, item) => sum + item.images.length, 0)
+  const capsOf = (key: string) => me.pricing.find((m) => m.model_key === key)?.caps
+  const referenceLimit = (key: string) => capsOf(key)?.maxReferences ?? DEFAULT_MAX_REFERENCES
+  // The most images any model here takes as Ingredients.
+  const maxVideoImages = Math.max(DEFAULT_MAX_REFERENCES, ...me.pricing.map((m) => m.caps?.maxReferences ?? 0))
   // Every Generate is one video; the number of images decides how they're used:
   // 1 = the start image · 2 = Start → End (or both Ingredients) · 3 = Ingredients.
   // ('separate' is the server's name for a start-image video.)
@@ -257,6 +284,8 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const characterReferences = kind === 'video' && characterImages > 0 && images.length === 0 && !source
   const usesReferences = kind === 'video' && ((images.length > 0 && imageMode === 'references') || characterReferences)
   const usesFrames = kind === 'video' && images.length > 0 && imageMode === 'frames'
+  // Images sent as Ingredients, counting the characters' pictures.
+  const referenceCount = images.length + characterImages
   const enoughReferences = (!usesReferences || images.length + characterImages >= (characterImages ? 1 : 2)) && (!usesFrames || images.length === 2)
   const jobsRef = useRef(jobs)
   useEffect(() => { jobsRef.current = jobs }, [jobs])
@@ -614,8 +643,8 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
       removeImage(assetId)
       return
     }
-    if (images.length >= MAX_VIDEO_IMAGES) {
-      setError(`Choose up to ${MAX_VIDEO_IMAGES} images for a video.`)
+    if (images.length >= maxVideoImages) {
+      setError(`Choose up to ${maxVideoImages} images for a video.`)
       return
     }
     setImages((previous) => [...previous, { jobId: job.id, assetId, url: asset.url }])
@@ -631,7 +660,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
 
   // A second image becomes the End image (or another Ingredient); a third makes them all Ingredients.
   function afterImagesAdded(count: number) {
-    if (count >= 3 || (count === 2 && chosenImageMode === 'references')) selectReferenceModel()
+    if (count >= 3 || (count === 2 && chosenImageMode === 'references')) selectReferenceModel(count + characterImages)
     else if (count === 2) selectFramesModel()
   }
 
@@ -639,7 +668,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   // go back to Start → End, and one image is the start image.
   function removeImage(assetId: number) {
     setImages((previous) => previous.filter((image) => image.assetId !== assetId))
-    setImageMode(images.length === 3 ? 'references' : 'frames')
+    setImageMode(images.length >= 3 ? 'references' : 'frames')
     setError('')
   }
 
@@ -673,7 +702,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
       extendFrom(job)
     } else {
       const selected = kind === 'image' ? editImages : images
-      const limit = kind === 'image' ? 3 : MAX_VIDEO_IMAGES
+      const limit = kind === 'image' ? 3 : maxVideoImages
       if (!selected.some((item) => item.assetId === asset.id)) {
         if (selected.length >= limit) {
           setError(`Choose up to ${limit} images for this prompt.`)
@@ -715,7 +744,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
         // Older prompts could make a video per image; now one Generate is one video, so such a
         // prompt comes back with its first image.
         const several = inputs.images.mode === 'separate' && inputs.images.items.length > 1
-        setImages(several ? inputs.images.items.slice(0, 1) : inputs.images.items.slice(0, MAX_VIDEO_IMAGES))
+        setImages(several ? inputs.images.items.slice(0, 1) : inputs.images.items.slice(0, maxVideoImages))
         setImageMode(inputs.images.mode)
         if (several) setError('This prompt made a video per image; it comes back with its first image. Add an End image or Ingredients if you need them.')
       }
@@ -773,7 +802,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     if (!picked.length) return
     const editing = kind === 'image'
     const selected = editing ? editImages : images
-    const limit = editing ? 3 : MAX_VIDEO_IMAGES
+    const limit = editing ? 3 : maxVideoImages
     const fresh = picked.filter((item) => !selected.some((s) => s.assetId === item.assetId))
     const room = Math.max(0, limit - selected.length)
     const added = fresh.slice(0, room)
@@ -792,12 +821,65 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     }
   }
 
+  // Picks or unpicks an image; with Shift, everything between the last pick and this one.
+  function pickImage(job: Job, assetId: number, range: boolean) {
+    const asset = job.assets.find((item) => item.id === assetId)
+    if (!asset) return
+    const from = range && lastPicked.current !== null ? galleryImages.findIndex((item) => item.assetId === lastPicked.current) : -1
+    const to = galleryImages.findIndex((item) => item.assetId === assetId)
+    lastPicked.current = assetId
+    if (from >= 0 && to >= 0) {
+      const span = galleryImages.slice(Math.min(from, to), Math.max(from, to) + 1)
+      setPicked((previous) => [...previous, ...span.filter((item) => !previous.some((p) => p.assetId === item.assetId))])
+      return
+    }
+    setPicked((previous) => previous.some((p) => p.assetId === assetId)
+      ? previous.filter((p) => p.assetId !== assetId)
+      : [...previous, { jobId: job.id, assetId, url: asset.url }])
+  }
+
+  // Dragging a picked image takes all the picked ones; any other image goes alone.
+  const dragData = (jobId: number, assetId: number) => JSON.stringify(picked.some((p) => p.assetId === assetId)
+    ? picked.map((p) => ({ jobId: p.jobId, assetId: p.assetId }))
+    : { jobId, assetId })
+
+  function addPicked() {
+    addPickedToPrompt(picked)
+    setPicked([])
+  }
+
+  useEffect(() => {
+    if (!picked.length) return
+    const key = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open], .setting-pop, .mention-list')) setPicked([])
+    }
+    document.addEventListener('keydown', key)
+    return () => document.removeEventListener('keydown', key)
+  }, [picked.length])
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- a new project starts with nothing picked
+    setPicked([])
+    lastPicked.current = null
+  }, [projectId])
+
   // A gallery item dropped on the page: an image joins the prompt as itself (no second upload),
   // and a video becomes the clip to extend.
   function dropGalleryItem(data: string) {
+    const findJob = (jobId: number) => jobs.find((item) => item.id === jobId) ?? favoriteJobs?.find((item) => item.id === jobId) ?? collectionMedia?.jobs.find((item) => item.id === jobId)
     try {
-      const { jobId, assetId } = JSON.parse(data) as { jobId: number; assetId: number }
-      const job = jobs.find((item) => item.id === jobId) ?? favoriteJobs?.find((item) => item.id === jobId) ?? collectionMedia?.jobs.find((item) => item.id === jobId)
+      const parsed = JSON.parse(data) as { jobId: number; assetId: number } | { jobId: number; assetId: number }[]
+      // Several picked images, dragged together.
+      if (Array.isArray(parsed)) {
+        const items = parsed.flatMap(({ jobId, assetId }) => {
+          const asset = findJob(jobId)?.assets.find((item) => item.id === assetId)
+          return asset ? [{ jobId, assetId, url: asset.url }] : []
+        })
+        if (items.length) addPickedToPrompt(items)
+        setPicked([])
+        return
+      }
+      const { jobId, assetId } = parsed
+      const job = findJob(jobId)
       const asset = job?.assets.find((item) => item.id === assetId)
       if (!job || !asset) return
       if (job.kind === 'video') extendFrom(job)
@@ -886,7 +968,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   // Files dragged from the desktop or another app; drags inside the page (scene clips) are left alone.
   const dragDepth = useRef(0)
   const [dropping, setDropping] = useState(false)
-  const modalOpen = pickerOpen || cropImage !== null || editingCharacter !== null
+  const modalOpen = pickerOpen || cropImage !== null || editingCharacter !== null || lightboxId !== null
   // A gallery drag is checked first: browsers also list a dragged page image as "Files".
   const carriesFiles = (event: DragEvent) => !modalOpen && (event.dataTransfer.types.includes(ASSET_DRAG_TYPE) || event.dataTransfer.types.includes('Files'))
   const dropHandlers = {
@@ -972,10 +1054,16 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     })
   }
 
-  function selectReferenceModel() {
+  // Ingredients need a model that takes reference images, and enough of them (counting the
+  // characters' images). Up to 3 on a non-Omni model: Veo 3.1 Quality, as before; more: Omni.
+  function selectReferenceModel(total = images.length + characterImages) {
     setParams((previous) => {
-      const supported = me.pricing.find((model) => model.model_key === previous.modelKey)?.caps?.referenceDuration
-      return supported ? previous : { ...previous, modelKey: 'veo-3.1', durationSeconds: 8 }
+      const takes = (key: string) => capsOf(key)?.referenceDuration !== undefined && referenceLimit(key) >= total
+      if (takes(previous.modelKey)) return previous
+      const preferred = canEditVideo(previous.modelKey) ? REFERENCE_MODELS : ['veo-3.1', ...REFERENCE_MODELS]
+      const next = preferred.find((key) => me.pricing.some((model) => model.model_key === key) && takes(key))
+      if (!next) return previous
+      return next === 'veo-3.1' ? { ...previous, modelKey: next, durationSeconds: 8 } : { ...previous, modelKey: next }
     })
   }
 
@@ -1008,7 +1096,6 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   }, [params, images.length, imageMode, kind])
 
   // What the chosen video model accepts (from the server): resolutions, lengths, Auto.
-  const capsOf = (key: string) => me.pricing.find((m) => m.model_key === key)?.caps
   const caps = kind === 'video' ? capsOf(params.modelKey) : undefined
   const framesMax = usesFrames && typeof caps?.endFrameDuration === 'object' ? caps.endFrameDuration.max : Infinity
   const maxSeconds = Math.min(caps ? (source ? caps.seconds.maxFromSource : caps.seconds.max) : 15, framesMax)
@@ -1051,7 +1138,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
       ? [...images, ...(source?.mode === 'animate' ? [{ jobId: source.job.id, assetId: source.assetId ?? source.job.assets[0]?.id, url: (source.job.assets.find((a) => a.id === source.assetId) ?? source.job.assets[0])?.url }] : [])]
         .filter((item): item is SelectedImage => item.assetId != null && !!item.url)
       : editImages
-    const carried = stills.slice(0, k === 'image' ? 3 : MAX_VIDEO_IMAGES)
+    const carried = stills.slice(0, k === 'image' ? 3 : maxVideoImages)
     setKind(k)
     setParams(k === 'image' && carried.length ? { ...DEFAULTS.image, count: 1 } : DEFAULTS[k])
     setSource(null)
@@ -1123,7 +1210,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     }
   }
 
-  const models = me.pricing.filter((p) => p.kind === kind && (!usesReferences || p.caps?.referenceDuration !== undefined) && (!usesFrames || !!p.caps?.endFrameDuration) && (!editing || canEditVideo(p.model_key)))
+  const models = me.pricing.filter((p) => p.kind === kind && (!usesReferences || (p.caps?.referenceDuration !== undefined && referenceLimit(p.model_key) >= referenceCount)) && (!usesFrames || !!p.caps?.endFrameDuration) && (!editing || canEditVideo(p.model_key)))
   const modelPrice = (m: (typeof models)[number]) => m.kind === 'video' ? `${m.credits_per_second} cr/s` : `${m.credits_per_image} cr/image`
   const left = me.allowance.remaining
   const enough = cost == null || cost <= me.balance
@@ -1135,6 +1222,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const settingModels = me.pricing.filter((p) => p.kind === kind).map((p) => {
     const c = p.caps
     const blocked = usesReferences && c?.referenceDuration === undefined ? 'No Ingredients'
+      : usesReferences && referenceLimit(p.model_key) < referenceCount ? `Up to ${referenceLimit(p.model_key)} images`
       : usesFrames && !c?.endFrameDuration ? 'No end frame'
       : editing && !canEditVideo(p.model_key) ? 'Can’t edit video' : null
     const tags = p.kind !== 'video' || !c ? [] : [
@@ -1160,7 +1248,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     if (source?.mode === 'extend') return `Continues from the clip’s last frame${scene ? ', placed right after it in the scene' : ', joined onto it as one longer video'}.${people && `${people} keep${chosenCharacters.length > 1 ? '' : 's'} their look and voice.`}`
     if (source?.mode === 'edit') return 'Describe the change. Omni keeps the rest of the shot.'
     if (usesFrames) return `One video from Start to End. ${typeof caps?.endFrameDuration === 'object' ? `Up to ${caps.endFrameDuration.max}s on this model.` : `${caps?.endFrameDuration ?? 8}s on this model.`}`
-    if (usesReferences && images.length) return `One video using ${images.length > 1 ? 'these images' : 'this image'} as ingredients (up to 3${characterImages ? ', counting characters’ images' : ''}).`
+    if (usesReferences && images.length) return `One video using ${images.length > 1 ? 'these images' : 'this image'} as ingredients (up to ${referenceLimit(params.modelKey)} on this model${characterImages ? ', counting characters’ images' : ''}).`
     if (images.length === 1 || source) return `The video starts on this image. Add a second image to end on it.${people && `${people} keep${chosenCharacters.length > 1 ? '' : 's'} their look and voice.`}`
     return 'Their images go to the model as references, with their look and voice.'
   })()
@@ -1200,6 +1288,11 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const galleryItems = visibleJobs.flatMap((job) => layout === 'grid' && job.kind === 'image' && job.status === 'succeeded' && job.assets.length > 1
     ? job.assets.map((asset) => ({ key: 'asset-' + asset.id, job: { ...job, assets: [asset] } }))
     : [{ key: 'job-' + job.id, job }])
+  // Every image in the gallery as shown, so the lightbox can step through them in order.
+  const galleryImages = inBin ? [] : visibleJobs.flatMap((job) => job.kind === 'image' && job.status === 'succeeded'
+    ? job.assets.map((asset) => ({ jobId: job.id, assetId: asset.id, url: asset.url })) : [])
+  const lightboxImages = inBin ? [] : visibleJobs.flatMap((job) => job.kind === 'image' && job.status === 'succeeded' ? job.assets : [])
+  const lightboxIndex = lightboxImages.findIndex((asset) => asset.id === lightboxId)
   const canGenerate = !!prompt.trim() && enough && withinToday && enoughReferences
 
   const shownPending = pending.filter((item) => !inBin && activeCollection === null && !inFavorites && (kindFilter === 'all' || kindFilter === item.kind))
@@ -1207,7 +1300,8 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     <Tile key={key} job={j} grid={layout === 'grid'} compact={compact} inBin={inBin} onTrash={moveAssetToBin} onDismiss={dismissJob} onRestore={(id) => restoreFromBin('assets', id)} onExtend={extendFrom} onAnimate={selectImage} onEdit={startEdit} onCrop={(job, asset) => setCropImage({ jobId: job.id, assetId: asset.id, url: asset.url })} editImageIds={editImages.map((item) => item.assetId)} collections={collections} activeCollection={activeCollection} onCollectionChange={changeCollectionAsset} onReuse={reusePrompt} onUpscale={upscale} upscaling={upscaling} selectedImageIds={images.map((item) => item.assetId)} onNewScene={(job) => newScene([job.id]).catch((err) => setError(err.message))}
       onEditVideo={editVideo} editingVideoId={source?.mode === 'edit' ? source.job.id : null}
       onFavorite={setFavorite} onRename={renameAsset} onUpscaleImage={upscaleImage} upscalingImage={upscalingImage} imageUpscale={me.imageUpscale}
-      onOpenVideo={openClip} />
+      onOpenVideo={openClip} onOpenImage={setLightboxId}
+      pickedIds={picked.map((item) => item.assetId)} onPick={pickImage} dragData={dragData} />
   )
   // Batch view: the jobs from one press of Generate share a row, like Flow.
   const batches = visibleJobs.reduce<Job[][]>((groups, job) => {
@@ -1253,6 +1347,8 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
       {pickerOpen && <AssetPicker jobs={jobs} uploading={uploading} error={error} onUpload={upload}
         onAdd={addAssetToPrompt} onClose={() => setPickerOpen(false)} />}
       {cropImage && <CropImage url={cropImage.url} onSave={saveCrop} onClose={() => setCropImage(null)} />}
+      {lightboxId !== null && lightboxIndex >= 0 && <ImageLightbox images={lightboxImages} index={lightboxIndex}
+        onIndex={(index) => setLightboxId(lightboxImages[index]?.id ?? null)} onClose={() => setLightboxId(null)} />}
       {editingCharacter !== null && <CharacterEditor character={editingCharacter === 'new' ? null : editingCharacter} jobs={jobs}
         uploading={uploading} onUpload={upload} onClose={() => setEditingCharacter(null)}
         onSaved={(saved) => {
@@ -1460,6 +1556,14 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
         </div>
 
         <div className="panel-foot" ref={composerDock}>
+          {picked.length > 0 && (
+            <div className="pick-bar" role="status">
+              <span className="num">{picked.length} image{picked.length > 1 ? 's' : ''} selected · drag {picked.length > 1 ? 'them' : 'it'} into the prompt</span>
+              <div className="spacer" />
+              <button className="btn sm" onClick={addPicked}>＋ Add to prompt</button>
+              <button className="btn sm ghost" onClick={() => setPicked([])} title="Clear the selection (Esc)">Clear</button>
+            </div>
+          )}
           <div className="composer">
             {mention && (
               <div className="mention-list" role="listbox" aria-label="Mention an image, video or character">
@@ -1487,7 +1591,13 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
               onKeyUp={(e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') findMention(e.currentTarget) }}
               onKeyDown={(e) => {
                 if (mentionKeys(e)) return
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void generate() }
+                // Enter sends, Shift+Enter starts a new line. Not while a keyboard is still composing
+                // a character (IME), and not on a held-down key, so one press is one generation.
+                if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  e.preventDefault()
+                  if (!e.repeat) void generate()
+                }
               }}
             />
             {uploading && !modalOpen && <span className="faint small composer-uploading">Uploading image…</span>}
@@ -1629,7 +1739,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
                   aria-expanded={openSetting === 'count'} aria-label={`${countValue} ${kind === 'video' ? 'video' : 'image'}${countValue > 1 ? 's' : ''}`}
                   onClick={() => toggleSetting('count')}>×{countValue}</button>
               )}
-              <button className="flow-generate" aria-label={cost == null ? 'Generate' : `Generate, about ${fmt(cost)} credits`} title="Generate (Ctrl+Enter)"
+              <button className="flow-generate" aria-label={cost == null ? 'Generate' : `Generate, about ${fmt(cost)} credits`} title="Generate (Enter · Shift+Enter for a new line)"
                 disabled={!canGenerate} onClick={() => generate()}>
                 <span className="num">{cost == null ? '…' : `≈ ${fmt(cost)}`}</span>
                 <span className="flow-generate-arrow" aria-hidden="true">{submitting ? <span className="flow-spinner" /> : '→'}</span>
@@ -1753,6 +1863,10 @@ type TileProps = {
   upscalingImage: number | null
   imageUpscale: { size: ImageUpscaleSize; credits: number }[]
   onOpenVideo: (job: Job) => void
+  onOpenImage: (assetId: number) => void
+  pickedIds: number[]
+  onPick: (job: Job, assetId: number, range: boolean) => void
+  dragData: (jobId: number, assetId: number) => string
 }
 
 // Names an image or video so it can be mentioned in a prompt with @.
@@ -1813,6 +1927,18 @@ function MoreMenu({ children }: { children: ReactNode }) {
 }
 
 // One press of Generate in batch view: its takes side by side, with the shared details beside them.
+// Puts this prompt, and the images it used, back in the prompt box to run again.
+function ReuseButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" className="reuse-btn" title="Reuse prompt and images" aria-label="Reuse prompt and images" onClick={onClick}>
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M9 14 4 9l5-5" />
+        <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+      </svg>
+    </button>
+  )
+}
+
 function BatchRow({ jobs, inBin, onReuse, children }: { jobs: Job[]; inBin: boolean; onReuse: (job: Job) => void; children: ReactElement[] }) {
   const first = jobs[jobs.length - 1]
   const running = jobs.filter((job) => job.status === 'running' || job.status === 'reserved').length
@@ -1822,7 +1948,10 @@ function BatchRow({ jobs, inBin, onReuse, children }: { jobs: Job[]; inBin: bool
     <div className="batch-row">
       <div className="batch-takes">{children}</div>
       <div className="batch-details">
-        <span className="prompt" dir="auto">{first.promptOriginal}</span>
+        <div className="prompt-line">
+          <span className="prompt" dir="auto">{first.promptOriginal}</span>
+          {!inBin && running === 0 && first.promptOriginal && <ReuseButton onClick={() => onReuse(first)} />}
+        </div>
         <div className="row small faint num">
           <span>{jobs.length} {first.kind}s</span>
           {first.kind === 'video' && <><span>·</span><span>{p.durationSeconds}s · {p.resolution} · {p.aspectRatio}</span></>}
@@ -1833,7 +1962,6 @@ function BatchRow({ jobs, inBin, onReuse, children }: { jobs: Job[]; inBin: bool
           <div className="spacer" />
           <span>{timeAgo(first.createdAt)}</span>
         </div>
-        {!inBin && running === 0 && first.promptOriginal && <button className="btn sm secondary" onClick={() => onReuse(first)}>Reuse prompt</button>}
       </div>
     </div>
   )
@@ -1854,7 +1982,7 @@ function PendingTile({ prompt, kind, count }: { prompt: string; kind: Kind; coun
   )
 }
 
-function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAnimate, onEdit, onCrop, editImageIds, collections, activeCollection, onCollectionChange, onReuse, onUpscale, upscaling, selectedImageIds, onNewScene, compact = false, onEditVideo, editingVideoId, onFavorite, onRename, onUpscaleImage, upscalingImage, imageUpscale, onOpenVideo }: TileProps) {
+function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAnimate, onEdit, onCrop, editImageIds, collections, activeCollection, onCollectionChange, onReuse, onUpscale, upscaling, selectedImageIds, onNewScene, compact = false, onEditVideo, editingVideoId, onFavorite, onRename, onUpscaleImage, upscalingImage, imageUpscale, onOpenVideo, onOpenImage, pickedIds, onPick, dragData }: TileProps) {
   const [now, setNow] = useState(() => Date.now())
   const videoRef = useRef<HTMLVideoElement>(null)
   const running = job.status === 'running' || job.status === 'reserved'
@@ -1896,7 +2024,7 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
           {imageUpscale.filter(({ size }) => size.endsWith('-pro')).map(({ size, credits }) => <option key={size} value={size}>To {upscaleLabel(size)} · {credits} cr</option>)}
         </optgroup>
       </select>
-      <a className="btn sm secondary" href={asset.url} download>Download</a>
+      <a className="btn sm secondary" href={asset.url} download={downloadName(asset)}>Download</a>
       {collectionActions(asset.id)}
       <button className="btn sm secondary bin-action" onClick={() => onTrash(asset.id)}>Delete image</button>
     </>
@@ -1932,7 +2060,7 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
     )}
     {grid && <FavoriteButton asset={job.assets[0]} onFavorite={onFavorite} />}
     <NameButton asset={job.assets[0]} onRename={onRename} />
-    <a className="btn sm secondary" href={job.assets[0].url} download>Download</a>
+    <a className="btn sm secondary" href={job.assets[0].url} download={downloadName(job.assets[0])}>Download</a>
     {collectionActions(job.assets[0].id)}
     <button className="btn sm ghost bin-action" onClick={() => onTrash(job.assets[0].id)}>Delete</button>
   </> : null
@@ -1961,7 +2089,7 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
               // The poster is a still kept by the browser, so going back to a view shows the clip at once;
               // the video itself loads only when it's previewed or opened.
               <button className="video-open" type="button" aria-label="Open this clip to extend, edit or trim it" disabled={inBin}
-                draggable={!inBin} onDragStart={(event) => { event.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify({ jobId: job.id, assetId: job.assets[0].id })); event.dataTransfer.effectAllowed = 'copy' }}
+                draggable={!inBin} onDragStart={(event) => startAssetDrag(event, JSON.stringify({ jobId: job.id, assetId: job.assets[0].id }))}
                 onClick={() => onOpenVideo(job)}
                 onMouseEnter={() => { const element = videoRef.current; if (element) { element.muted = true; void element.play().catch(() => {}) } }}
                 onMouseLeave={() => { const element = videoRef.current; if (element) { element.pause(); element.currentTime = 0 } }}>
@@ -1981,11 +2109,27 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
         {job.status === 'succeeded' && job.kind === 'image' && (
           <div className={`imgs ${job.assets.length === 1 ? 'one' : ''}`}>
             {job.assets.map((a) => (
-              <div key={a.id} className="img-cell">
+              <div key={a.id} className={`img-cell${pickedIds.includes(a.id) ? ' picked' : ''}${pickedIds.length ? ' picking' : ''}`}>
                 <a className="image-preview" href={a.url} target="_blank" rel="noreferrer" aria-label="Open image preview" draggable={!inBin}
-                  onDragStart={(event) => { event.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify({ jobId: job.id, assetId: a.id })); event.dataTransfer.effectAllowed = 'copy' }}>
+                  onClick={(event) => {
+                    // A click opens the lightbox, or picks while some images are picked; Ctrl/⌘-click
+                    // picks, Shift-click picks a range. A middle click still opens a new tab.
+                    if (inBin || event.button !== 0 || event.altKey) return
+                    event.preventDefault()
+                    if (event.ctrlKey || event.metaKey || event.shiftKey || pickedIds.length) onPick(job, a.id, event.shiftKey)
+                    else onOpenImage(a.id)
+                  }}
+                  onDragStart={(event) => startAssetDrag(event, dragData(job.id, a.id))}>
                   <img src={a.url} alt="" draggable={false} loading="lazy" decoding="async" />
                 </a>
+                {!inBin && (
+                  <button type="button" className="pick-btn" aria-pressed={pickedIds.includes(a.id)}
+                    aria-label={pickedIds.includes(a.id) ? 'Unselect this image' : 'Select this image'}
+                    title="Select to drag several images into the prompt (Ctrl/⌘-click · Shift-click for a range)"
+                    onClick={(event) => onPick(job, a.id, event.shiftKey)}>
+                    <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 5 5 9-10" /></svg>
+                  </button>
+                )}
                 {!grid && imageActions(a)}
               </div>
             ))}
@@ -1995,7 +2139,10 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
       <div className="foot">
         {grid && ready && job.kind === 'image' && imageActions(job.assets[0])}
         {!compact && <>
-          <span className="prompt" dir="auto">{job.promptOriginal}</span>
+          <div className="prompt-line">
+            <span className="prompt" dir="auto">{job.promptOriginal}</span>
+            {!inBin && !running && job.modelKey !== 'upload' && job.promptOriginal && <ReuseButton onClick={() => onReuse(job)} />}
+          </div>
           <div className="row small faint num">
             <span>{label}</span>
             <span>·</span>
@@ -2005,9 +2152,6 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
             <div className="spacer" />
             <span>{timeAgo(job.createdAt)}</span>
           </div>
-          {!inBin && !running && job.modelKey !== 'upload' && job.promptOriginal && !videoReady && (
-            <button className="btn sm secondary" onClick={() => onReuse(job)}>Reuse prompt</button>
-          )}
         </>}
         {inBin && job.kind === 'video' && job.assets[0] && <button className="btn sm secondary" onClick={() => onRestore(job.assets[0].id)}>Restore video</button>}
         {!inBin && videoReady && (
@@ -2020,7 +2164,6 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
                 {editingVideoId === job.id ? '✓ Editing' : 'Edit video'}
               </button>
               <button className="btn sm secondary" title="Start a scene timeline with this clip" onClick={() => onNewScene(job)}>Add to scene</button>
-              {!compact && job.promptOriginal && <button className="btn sm secondary" onClick={() => onReuse(job)}>Reuse prompt</button>}
               {!grid && <>
                 <FavoriteButton asset={job.assets[0]} onFavorite={onFavorite} iconOnly />
                 <MoreMenu>{videoMore}</MoreMenu>

@@ -281,6 +281,9 @@ export async function initDb() {
       name TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS projects_user ON projects (user_id, id);
+    -- A deleted project waits 30 days, then its media is removed for good (purged_at). The row
+    -- stays so its jobs still point at it for the ledger and admin.
+    ALTER TABLE projects ADD COLUMN IF NOT EXISTS deleted_at BIGINT, ADD COLUMN IF NOT EXISTS purged_at BIGINT;
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS project_id INTEGER, ADD COLUMN IF NOT EXISTS inputs TEXT;
     -- A failed card the user removed from the gallery. The row stays for the ledger and admin.
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS dismissed_at BIGINT;

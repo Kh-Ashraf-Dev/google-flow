@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { serve } from '@hono/node-server'
@@ -521,17 +521,21 @@ const projectName = (value: unknown) => {
   return name
 }
 
-type ProjectListRow = { id: number; name: string; created_at: number; updated_at: number; last_job: number | null; items: number; cover: string | null }
+type ProjectListRow = { id: number; name: string; created_at: number; updated_at: number; deleted_at: number | null; last_job: number | null; items: number; cover: string | null }
+
+// A deleted project can be restored for this long, then its media is removed for good.
+const PROJECT_KEEP_MS = 30 * 24 * 60 * 60 * 1000
 
 const projectView = (row: ProjectListRow) => {
   const [file, mime] = row.cover?.split('|') ?? []
   return {
     id: row.id, name: row.name, createdAt: row.created_at, updatedAt: Math.max(row.updated_at, row.last_job ?? 0), items: row.items,
     cover: file ? { url: `/media/${file}`, mime } : null,
+    ...(row.deleted_at ? { deletedAt: row.deleted_at, purgeAt: row.deleted_at + PROJECT_KEEP_MS } : {}),
   }
 }
 
-const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at,
+const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at, p.deleted_at,
   (SELECT MAX(j.created_at) FROM jobs j WHERE j.project_id = p.id) AS last_job,
   (SELECT COUNT(*) FROM assets a JOIN jobs j ON j.id = a.job_id WHERE j.project_id = p.id AND a.deleted_at IS NULL) AS items,
   (SELECT a.file || '|' || a.mime FROM assets a JOIN jobs j ON j.id = a.job_id WHERE j.project_id = p.id AND a.deleted_at IS NULL ORDER BY a.id DESC LIMIT 1) AS cover
@@ -540,8 +544,14 @@ const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at,
 const oneProject = async (id: number) => projectView((await db.get<ProjectListRow>(`${PROJECT_SELECT} WHERE p.id = ?`, id))!)
 
 api.get('/projects', async (c) => {
-  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ?`, c.get('user').id)
+  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NULL`, c.get('user').id)
   return c.json(rows.map(projectView).sort((a, b) => b.updatedAt - a.updatedAt))
+})
+
+// Recently deleted projects, newest first, while they can still be restored.
+api.get('/projects/deleted', async (c) => {
+  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NOT NULL AND p.purged_at IS NULL ORDER BY p.deleted_at DESC`, c.get('user').id)
+  return c.json(rows.map(projectView))
 })
 
 api.get('/projects/:id', async (c) => c.json(await oneProject((await ownProject(c.get('user').id, c.req.param('id'))).id)))
@@ -561,6 +571,57 @@ api.patch('/projects/:id', async (c) => {
   await db.run('UPDATE projects SET name = ?, updated_at = ? WHERE id = ?', projectName(name), Date.now(), project.id)
   return c.json(await oneProject(project.id))
 })
+
+// Deleting moves a project to "Recently deleted"; nothing is removed until 30 days later.
+api.delete('/projects/:id', async (c) => {
+  const user = c.get('user')
+  const project = await ownProject(user.id, c.req.param('id'))
+  await db.run('UPDATE projects SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', Date.now(), project.id)
+  await audit(user.id, 'project.deleted', { projectId: project.id, name: project.name })
+  return c.json({ ok: true })
+})
+
+api.post('/projects/:id/restore', async (c) => {
+  const user = c.get('user')
+  const id = Number(c.req.param('id'))
+  const updated = Number.isSafeInteger(id) && id > 0 && id <= 2147483647 && await db.run(
+    'UPDATE projects SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL',
+    Date.now(), id, user.id)
+  if (!updated) return c.json({ error: 'Project not found, or already removed for good' }, 404)
+  await audit(user.id, 'project.restored', { projectId: id })
+  return c.json(await oneProject(id))
+})
+
+// Removes the media, scenes and collections of projects deleted over 30 days ago. Images a
+// character still uses are kept, so the character keeps working. Jobs stay for the ledger.
+async function purgeDeletedProjects() {
+  const due = await db.all<{ id: number; user_id: number }>(
+    'SELECT id, user_id FROM projects WHERE deleted_at IS NOT NULL AND purged_at IS NULL AND deleted_at < ?', Date.now() - PROJECT_KEEP_MS)
+  for (const project of due) {
+    const files = await tx(async () => {
+      const assets = await db.all<{ id: number; file: string }>(`SELECT a.id, a.file FROM assets a JOIN jobs j ON j.id = a.job_id
+        WHERE j.project_id = ? AND NOT EXISTS (SELECT 1 FROM characters ch WHERE ch.deleted_at IS NULL AND a.id = ANY(ch.asset_ids))`, project.id)
+      if (assets.length) await db.run('DELETE FROM assets WHERE id = ANY(?)', assets.map((a) => a.id))
+      await db.run('DELETE FROM scenes WHERE project_id = ?', project.id)
+      await db.run('DELETE FROM media_collections WHERE project_id = ?', project.id)
+      await db.run('UPDATE projects SET purged_at = ? WHERE id = ?', Date.now(), project.id)
+      return assets.map((a) => a.file)
+    })
+    // Files go after the rows are gone, so nothing points at a missing file.
+    for (const file of files) {
+      rmSync(join(config.dataDir, 'media', file), { force: true })
+      rmSync(join(config.dataDir, 'media', 'posters', `${file}.jpg`), { force: true })
+    }
+    await audit(null, 'project.purged', { projectId: project.id, userId: project.user_id, files: files.length })
+    console.log(`[projects] removed project ${project.id} for good (${files.length} files)`)
+  }
+}
+
+function schedulePurge() {
+  const run = () => purgeDeletedProjects().catch((err) => console.error('[projects] purge failed', (err as Error).message))
+  void run()
+  setInterval(run, 6 * 60 * 60 * 1000).unref()
+}
 
 // ---------- voices ----------
 // Preset voices for characters, with a short spoken sample of each (made once, then kept).
@@ -983,6 +1044,7 @@ await initDb()
 await loadPricing()
 const recovered = await recoverInterruptedJobs()
 if (recovered) console.log(`Refunded ${recovered} job(s) interrupted by the last restart`)
+schedulePurge()
 
 serve({ fetch: app.fetch, port: config.port }, () => {
   console.log(`Studio API on http://localhost:${config.port} · Postgres (Neon) · ${config.mock ? 'MOCK provider (no Google calls)' : 'Vertex AI'}`)

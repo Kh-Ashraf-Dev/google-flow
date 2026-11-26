@@ -199,7 +199,16 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .scene-chip { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 999px; background: var(--bg-surface); border: 1px solid var(--border); cursor: pointer; font-size: 13px; }
 .scene-chip:hover { background: var(--bg-overlay); }
 .tile-actions { margin-top: 4px; flex-wrap: wrap; }
-.img-cell { min-width: 0; }
+.img-cell { min-width: 0; position: relative; }
+/* Picking several images to drag into the prompt */
+.pick-btn { position: absolute; top: 8px; left: 8px; z-index: 2; width: 24px; height: 24px; padding: 0; border-radius: 50%; border: 2px solid #fff; background: rgb(0 0 0 / .35); color: transparent; display: grid; place-items: center; cursor: pointer; opacity: 0; transition: opacity .15s; }
+.img-cell:hover .pick-btn, .img-cell.picking .pick-btn, .pick-btn:focus-visible { opacity: 1; }
+.pick-btn:hover { background: rgb(0 0 0 / .6); }
+.img-cell.picked .pick-btn { opacity: 1; background: var(--gold, #e2b866); border-color: var(--gold, #e2b866); color: #111; }
+.img-cell.picked .image-preview { outline: 3px solid var(--gold, #e2b866); outline-offset: -3px; }
+.img-cell.picked .image-preview img { transform: scale(.94); transition: transform .15s; }
+.pick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px 6px 14px; border-radius: 999px; background: #171717; border: 1px solid #343434; font-size: 13px; }
+.drag-count { position: fixed; top: -100px; left: 0; padding: 6px 12px; border-radius: 999px; background: var(--gold, #e2b866); color: #111; font: 600 13px system-ui, sans-serif; }
 .upload-image { position: relative; cursor: pointer; }
 .upload-image:focus-within { outline: 2px solid currentColor; outline-offset: 2px; }
 .upload-image input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
@@ -213,9 +222,32 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .crop-preview { position: relative; overflow: hidden; max-width: 100%; touch-action: none; }
 .crop-preview img { display: block; max-width: 100%; max-height: 48dvh; width: auto; height: auto; user-select: none; }
 .crop-selection { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 999px rgb(0 0 0 / .57); cursor: move; }
+.crop-handle { position: absolute; width: 18px; height: 18px; border: 0 solid #fff; touch-action: none; z-index: 1; }
+.crop-handle.nw { left: -2px; top: -2px; border-width: 4px 0 0 4px; cursor: nwse-resize; }
+.crop-handle.ne { right: -2px; top: -2px; border-width: 4px 4px 0 0; cursor: nesw-resize; }
+.crop-handle.sw { left: -2px; bottom: -2px; border-width: 0 0 4px 4px; cursor: nesw-resize; }
+.crop-handle.se { right: -2px; bottom: -2px; border-width: 0 4px 4px 0; cursor: nwse-resize; }
+.crop-size { margin: -4px 0 10px; }
 .crop-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px 14px; margin-bottom: 12px; }
 .crop-controls label { display: grid; gap: 4px; font-size: 12px; }
 .crop-controls input { width: 100%; }
+/* A prompt with its reuse arrow */
+.prompt-line { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.prompt-line .prompt { flex: 1; min-width: 0; }
+.reuse-btn { flex: none; width: 28px; height: 28px; margin: -4px -4px 0 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-2); display: inline-grid; place-items: center; cursor: pointer; }
+.reuse-btn:hover, .reuse-btn:focus-visible { background: var(--bg-overlay); color: var(--text); }
+/* Full-size image over the gallery */
+.lightbox { box-sizing: border-box; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 12px 16px 16px; border: 0; background: rgb(0 0 0 / .92); color: var(--text); display: flex; flex-direction: column; gap: 10px; }
+.lightbox:not([open]) { display: none; }
+.lightbox::backdrop { background: rgb(0 0 0 / .6); }
+.lightbox-bar { display: flex; align-items: center; gap: 8px; }
+.lightbox-bar .btn { text-decoration: none; }
+.lightbox-stage { flex: 1; min-height: 0; display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; grid-template-rows: minmax(0, 1fr); align-items: center; justify-items: center; gap: 8px; }
+.lightbox-stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--r-sm); user-select: none; }
+.lightbox-nav { width: 44px; height: 44px; border-radius: 50%; border: 0; background: var(--bg-overlay); color: var(--text); font-size: 26px; line-height: 1; cursor: pointer; }
+.lightbox-nav:hover:not(:disabled) { background: var(--bg-hover); }
+.lightbox-nav:disabled { opacity: .25; cursor: default; }
+@media (max-width: 600px) { .lightbox-stage { grid-template-columns: 36px minmax(0, 1fr) 36px; gap: 4px; } .lightbox-nav { width: 34px; height: 34px; font-size: 20px; } }
 .one-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .icon-btn { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--bg-overlay); color: var(--text); cursor: pointer; display: inline-grid; place-items: center; font-size: 12px; flex: none; }
 .icon-btn:hover { background: var(--bg-hover); }
@@ -737,6 +769,12 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .project-open:hover .project-cover { filter: brightness(1.12); }
 .project-meta { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .project-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.project-delete { padding: 0 8px; color: var(--text-3); }
+.project-delete:hover:not(:disabled) { color: #f28b82; }
+.home-deleted { border-top: 1px solid #222; padding-top: 16px; }
+.home-deleted summary { cursor: pointer; color: var(--text-2); font-weight: 500; width: fit-content; }
+.home-deleted p { margin: 8px 0 12px; }
+.project-card.deleted .project-cover { filter: grayscale(.8) brightness(.7); }
 .project-rename { height: 32px; }
 .project-title {
   flex: 0 1 190px; min-width: 90px; height: 34px; padding: 0 12px; border: 1px solid transparent; border-radius: 999px;

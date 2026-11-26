@@ -6,7 +6,7 @@ import * as ledger from './ledger.ts'
 import { appendClip, frameAt, lastFrame, modelImage, trimClip } from './media.ts'
 import { voiceText } from './voices.ts'
 import { keywordHit, type CheckResult } from './policy.ts'
-import { estimate, IMAGE_UPSCALE_KEY, IMAGE_UPSCALE_SIZES, IMAGE_UPSCALE_USD, imageUpscaleCredits, imageUpscaleTarget, normalize, rule, upscaleOptions, videoCaps, type GenerationParams, type ImageUpscaleSize, type Resolution } from './pricing.ts'
+import { estimate, IMAGE_UPSCALE_KEY, IMAGE_UPSCALE_SIZES, IMAGE_UPSCALE_USD, imageUpscaleCredits, imageUpscaleTarget, maxReferences, normalize, rule, upscaleOptions, videoCaps, type GenerationParams, type ImageUpscaleSize, type Resolution } from './pricing.ts'
 import * as provider from './provider.ts'
 import { upscaleGeminiImage, upscaleOmni } from './vertex.ts'
 
@@ -45,7 +45,7 @@ export type ProjectRow = { id: number; user_id: number; name: string; created_at
 export async function ownProject(userId: number, value: unknown): Promise<ProjectRow> {
   const id = Number(value)
   const project = Number.isSafeInteger(id) && id > 0 && id <= 2147483647
-    ? await db.get<ProjectRow>('SELECT * FROM projects WHERE id = ? AND user_id = ?', id, userId)
+    ? await db.get<ProjectRow>('SELECT * FROM projects WHERE id = ? AND user_id = ? AND deleted_at IS NULL', id, userId)
     : undefined
   if (!project) throw new JobError('Project not found')
   return project
@@ -259,9 +259,13 @@ export async function createJobs(userId: number, input: CreateJobInput) {
     throw new JobError('Characters need a model that takes reference images: an Omni model or Veo 3.1 Quality')
   }
   if (images !== undefined) {
+    if (images?.mode === 'references' && Array.isArray(images.items) && images.items.length > maxReferences(input.params.modelKey)) {
+      const limit = maxReferences(input.params.modelKey)
+      throw new JobError(`This model takes at most ${limit} reference images. Remove some${limit < 10 ? ', or choose Omni 1.2 Flash (up to 10)' : ''}.`)
+    }
     if (!images || !['separate', 'references', 'frames'].includes(images.mode) || !Array.isArray(images.items) ||
       images.items.length < (images.mode === 'frames' || (images.mode === 'references' && !characterFrames.length) ? 2 : 1) ||
-      images.items.length > (images.mode === 'frames' ? 2 : images.mode === 'references' ? 3 : 1) ||
+      images.items.length > (images.mode === 'frames' ? 2 : images.mode === 'references' ? maxReferences(input.params.modelKey) : 1) ||
       images.items.some((item) => !item || !Number.isSafeInteger(item.jobId) || !Number.isSafeInteger(item.assetId)) ||
       new Set(images.items.map((item) => item.assetId)).size !== images.items.length ||
       input.sourceJobId != null || input.sourceAssetId != null) {
@@ -321,7 +325,10 @@ export async function createJobs(userId: number, input: CreateJobInput) {
   }
   const references = images?.mode === 'references' ? [...selected.map((item) => item.frame), ...characterFrames]
     : characterReferences ? characterFrames : []
-  if (references.length > 3) throw new JobError('A video takes at most 3 reference images, counting the characters’ images. Remove an image or a character.')
+  const referenceLimit = maxReferences(params.modelKey)
+  if (references.length > referenceLimit) {
+    throw new JobError(`This model takes at most ${referenceLimit} reference images, counting the characters’ images. Remove an image or a character${referenceLimit < 10 ? ', or choose Omni 1.2 Flash (up to 10)' : ''}.`)
+  }
   // Names only matter where images go to the model together: edit/combine and references.
   // They follow the order the images are sent in (imageSources, references).
   const characterNames = characters.list.flatMap((c) => c.frames.map(() => c.name))

@@ -8,6 +8,9 @@ export type VideoCaps = {
   seconds: { min: number; max: number; step: number; maxFromSource: number }
   autoAspect: boolean
   referenceDuration?: number | 'any'
+  // How many reference images (Ingredients) one video takes, counting characters' images.
+  // Google Flow's numbers; Vertex took 11 on 1.2 and 8 on 1.1 when tested (2026-11-26).
+  maxReferences?: number
   // Takes a start and an end image (Flow's Frames to video): a fixed length (Veo), or any
   // length up to a maximum (Omni).
   endFrameDuration?: number | { max: number }
@@ -23,19 +26,19 @@ const VIDEO_CAPS: Record<string, VideoCaps> = {
   'omni-flash-1.2': {
     resolutions: ['360p', '720p', '1080p', '4k'],
     seconds: { min: 3, max: 15, step: 1, maxFromSource: 15 },
-    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any',
+    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any', maxReferences: 10,
     // Google's docs: first and last frame videos are 3 to 10 seconds.
     endFrameDuration: { max: 10 },
   },
   'omni-flash': {
     resolutions: ['360p', '720p', '1080p', '4k'],
     seconds: { min: 3, max: 10, step: 1, maxFromSource: 10 },
-    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any',
+    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any', maxReferences: 7,
     // Not in Google's docs, but tested on Vertex (2026-11-18): the video starts on the first
     // image and ends on the second, like 1.2.
     endFrameDuration: { max: 10 },
   },
-  'veo-3.1': { resolutions: ['720p', '1080p', '4k'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p', '4k'], referenceDuration: 8, endFrameDuration: 8 },
+  'veo-3.1': { resolutions: ['720p', '1080p', '4k'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p', '4k'], referenceDuration: 8, maxReferences: 3, endFrameDuration: 8 },
   'veo-3.1-fast': { resolutions: ['720p', '1080p'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p'], endFrameDuration: 8 },
   'veo-3.1-lite': { resolutions: ['720p', '1080p'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p'] },
   // fal.ai. Kling takes 3 to 15 seconds and an end image; Wan makes 5 or 10 seconds.
@@ -50,6 +53,8 @@ const VIDEO_CAPS: Record<string, VideoCaps> = {
 }
 
 export const videoCaps = (modelKey: string) => VIDEO_CAPS[modelKey]
+// Veo 3.1 takes at most 3 reference images (Google's limit).
+export const maxReferences = (modelKey: string) => VIDEO_CAPS[modelKey]?.maxReferences ?? 3
 
 // 1 credit = $0.08. Credits per second are Google's price ÷ $0.08, rounded up to a whole
 // credit at 720p and 1080p. The USD rates are used for the daily spend cap.

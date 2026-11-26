@@ -14,6 +14,7 @@ export type PricingRule = {
     seconds: { min: number; max: number; step: number; maxFromSource: number }
     autoAspect: boolean
     referenceDuration?: number | 'any'
+    maxReferences?: number
     // Takes a start and an end image; the clip is this many seconds.
     endFrameDuration?: number | { max: number }
     fullLengthOnly: ('360p' | '720p' | '1080p' | '4k')[]
@@ -91,7 +92,7 @@ export type Job = {
 
 export type Collection = { id: number; name: string }
 
-export type Project = { id: number; name: string; createdAt: number; updatedAt: number; items: number; cover: { url: string; mime: string } | null }
+export type Project = { id: number; name: string; createdAt: number; updatedAt: number; items: number; cover: { url: string; mime: string } | null; deletedAt?: number; purgeAt?: number }
 
 export type Character = { id: number; name: string; look: string; voice: string; voiceId: string | null; images: { assetId: number; url: string }[] }
 // A preset voice for characters; its sample plays from /api/voices/:id/sample.
@@ -119,6 +120,15 @@ export const clipSeconds = (j: Job) => j.seconds ?? j.params.durationSeconds ?? 
 // A JPEG still of a video's first moment, made once on the server and kept by the browser.
 export const posterUrl = (videoUrl: string) => videoUrl.replace(/^(\/media\/[^?#]+)/, '$1/poster')
 export const isPlayable =(j: Job) => j.status === 'succeeded' && !!j.assets[0]
+
+// The file name a download saves as: the name the user gave it, or the browser's default.
+const EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4' }
+export function downloadName(asset: { name: string | null; mime: string }) {
+  const name = asset.name?.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').trim()
+  if (!name) return ''
+  const ext = EXTENSIONS[asset.mime] ?? asset.mime.split('/')[1]?.split(';')[0]
+  return ext ? `${name}.${ext}` : name
+}
 
 export function clock(s: number) {
   const t = Math.max(0, Math.floor(s))
