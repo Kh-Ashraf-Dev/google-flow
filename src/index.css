@@ -208,6 +208,8 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .img-cell.picked .image-preview { outline: 3px solid var(--gold, #e2b866); outline-offset: -3px; }
 .img-cell.picked .image-preview img { transform: scale(.94); transition: transform .15s; }
 .pick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px 6px 14px; border-radius: 999px; background: #171717; border: 1px solid #343434; font-size: 13px; }
+.budget-warning { padding: 8px 14px; border-radius: 14px; background: #2a2210; border: 1px solid #6b5420; color: #f1dcae; font-size: 13px; line-height: 1.5; }
+.budget-warning.full { background: #2c1514; border-color: var(--danger-line); color: var(--danger); }
 .drag-count { position: fixed; top: -100px; left: 0; padding: 6px 12px; border-radius: 999px; background: var(--gold, #e2b866); color: #111; font: 600 13px system-ui, sans-serif; }
 .upload-image { position: relative; cursor: pointer; }
 .upload-image:focus-within { outline: 2px solid currentColor; outline-offset: 2px; }
@@ -712,6 +714,18 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
   .studio .flow-grid .tile.ready:hover > .foot, .studio .flow-grid .tile.ready:focus-within > .foot {
     max-height: none; padding-block: 7px; border-top-width: 1px; overflow: visible; opacity: 1; pointer-events: auto;
   }
+  /* The details float over the row below, so hovering a card doesn't push the other rows down. */
+  .studio .flow-grid .tile.ready { position: relative; overflow: visible; }
+  .studio .flow-grid .tile.ready > .media { border-radius: 12px; overflow: hidden; }
+  .studio .flow-grid .tile.ready:hover, .studio .flow-grid .tile.ready:focus-within {
+    z-index: 5; border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+  }
+  .studio .flow-grid .tile.ready:hover > .media, .studio .flow-grid .tile.ready:focus-within > .media { border-radius: 12px 12px 0 0; }
+  .studio .flow-grid .tile.ready:hover > .foot, .studio .flow-grid .tile.ready:focus-within > .foot {
+    position: absolute; top: 100%; left: -1px; right: -1px;
+    background: #141414; border: 1px solid #3d3d3d; border-top-color: #292929; border-radius: 0 0 13px 13px;
+    box-shadow: 0 16px 30px #000c;
+  }
 }
 
 .collection-toolbar { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -719,16 +733,12 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .studio .bin-action:hover { background: #402322; }
 .bin-collection { cursor: default; }
 
-.flow-grid-column { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 
 /* View switch in the toolbar (was hidden in a menu). */
 .flow-view { flex: none; background: #171717; padding: 3px; border-radius: 999px; }
 .flow-view button { border-radius: 999px; padding: 5px 11px; font-size: 12.5px; white-space: nowrap; }
 @media (max-width: 720px) { .flow-view button { padding: 5px 8px; font-size: 0; } .flow-view button span { font-size: 14px; } }
 
-/* "Keep prompt" switch in the composer. */
-.keep-prompt { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); cursor: pointer; white-space: nowrap; user-select: none; }
-.keep-prompt input { accent-color: var(--accent); margin: 0; }
 
 /* Save frame: over the video, shown on hover or keyboard focus. */
 .frame-btn {
@@ -888,7 +898,6 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 .setting-tag { padding: 2px 6px; border-radius: 6px; background: #2a2b2d; color: #c4c7c5; font-size: 11px; line-height: 14px; }
 .setting-tag.warn { background: #3a2a0e; color: #ffd580; }
 .setting-check { width: 14px; color: #8ab4f8; font-weight: 700; }
-.flow-credit-line .keep-prompt { margin-inline-end: 4px; }
 
 /* Character voices: preset voices with a sample to play. */
 .voice-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }

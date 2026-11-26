@@ -170,8 +170,6 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const [bin, setBin] = useState<{ jobs: Job[]; collections: Collection[] } | null>(null)
   const [layout, setLayoutState] = useState<'batch' | 'grid'>(() => stored('studio.layout', 'grid', ['batch', 'grid'] as const))
   const setLayout = (value: 'batch' | 'grid') => { setLayoutState(value); store('studio.layout', value) }
-  const [keepPrompt, setKeepPromptState] = useState(() => stored('studio.keepPrompt', 'on', ['on', 'off'] as const) === 'on')
-  const setKeepPrompt = (value: boolean) => { setKeepPromptState(value); store('studio.keepPrompt', value ? 'on' : 'off') }
   const [savingFrame, setSavingFrame] = useState<number | null>(null)
   const [search, setSearch] = useState('')
   const [favoriteJobs, setFavoriteJobs] = useState<Job[] | null>(null)
@@ -290,7 +288,10 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const jobsRef = useRef(jobs)
   useEffect(() => { jobsRef.current = jobs }, [jobs])
 
-  const loadJobs = useCallback(async () => setJobs(await api<Job[]>(`/jobs?project=${projectId}`)), [projectId])
+  // Failed cards from before the page was opened are left out, so a refresh clears them (like
+  // Google Flow); ones that fail while you're here stay until the next refresh or "Clear failed".
+  const openedAt = useRef(Date.now())
+  const loadJobs = useCallback(async () => setJobs(await api<Job[]>(`/jobs?project=${projectId}&failedSince=${openedAt.current}`)), [projectId])
   const loadScenes = useCallback(async () => {
     setScenes(await api<Scene[]>(`/scenes?project=${projectId}`))
     setScenesLoaded(true)
@@ -464,6 +465,16 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     try {
       await api(`/jobs/${jobId}`, undefined, 'DELETE')
       setJobs((previous) => previous.filter((job) => job.id !== jobId))
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
+
+  async function clearFailed() {
+    setError('')
+    try {
+      await api(`/jobs/dismiss-failed?project=${projectId}`, {})
+      setJobs((previous) => previous.filter((job) => job.status !== 'failed'))
     } catch (err) {
       setError((err as Error).message)
     }
@@ -1155,10 +1166,31 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     setError('')
     // Everything this press uses, read now: you can change the prompt while it's being sent.
     const text = withLooks(prompt, looks, kind)
-    const sent = { prompt, kind, params, images, imageMode, editImages, source, characters: promptCharacters, scene }
+    const sent = { prompt, kind, params, images, imageMode, editImages, source, characters: promptCharacters, scene, looks }
     const id = ++pendingId.current
     // Show a card right away: the content check and job setup take a few seconds.
     setPending((list) => [{ id, prompt: text, kind, count: (images.length && imageMode === 'separate' ? images.length : 1) * videoCount }, ...list])
+    // The prompt box empties at once, ready for the next prompt (like Google Flow). Reuse prompt
+    // on the new card brings this one back. If it's blocked or can't start, it comes back by
+    // itself, unless you've already started writing the next one.
+    setPrompt('')
+    setPromptCharacters([])
+    setLooksState({})
+    setSource(null)
+    setEditImages([])
+    setImages([])
+    setImageMode('frames')
+    const putBack = () => {
+      // (promptRef can still hold this prompt when the refusal came back without waiting.)
+      if (promptRef.current.trim() && promptRef.current !== sent.prompt) return
+      setPrompt(sent.prompt)
+      setPromptCharacters(sent.characters)
+      setLooksState(sent.looks)
+      setSource(sent.source)
+      setEditImages(sent.editImages)
+      setImages(sent.images)
+      setImageMode(sent.imageMode)
+    }
     // The server accepts a check for 30 minutes; a kept one is checked again before that.
     const reuse = check && checkedText.current === text && Date.now() - checkedAt.current < 25 * 60 * 1000 ? check : null
     try {
@@ -1169,7 +1201,10 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
       setFinalPrompt(checkedPrompt)
       // The content policy still runs on every Generate; a blocked prompt stops here at no cost.
       // "Review" matches still generate, and the job is marked Needs review for the admin.
-      if (!checked.allowed || !checkedPrompt.trim()) return
+      if (!checked.allowed || !checkedPrompt.trim()) {
+        putBack()
+        return
+      }
       const request = {
         checkId: checked.checkId, finalPrompt: checkedPrompt, params: sent.params,
         editImages: sent.editImages.length ? sent.editImages.map(({ jobId, assetId }) => ({ jobId, assetId })) : undefined,
@@ -1186,25 +1221,15 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
         })
         : await api<Job[]>('/jobs', request)
       setJobs((prev) => [...created].reverse().concat(prev))
-      // Keeping the prompt keeps everything it was made with (text, characters, images, start
-      // frame or video), so you can make more takes. Otherwise it's cleared, unless you already
-      // started writing the next one.
-      if (!keepPrompt && promptRef.current === sent.prompt) {
-        setPrompt('')
-        setPromptCharacters([])
-        setLooksState({})
-        setCheck(null)
-        setSource(null)
-        setEditImages([])
-        setImages([])
-        setImageMode('frames')
-      }
+      // The check belonged to this prompt; the box is empty now (or holds the next one).
+      if (!promptRef.current.trim()) setCheck(null)
       // Started from a clip's page: go back to the gallery, where the new card is.
       if (view.clipId != null) go({})
       if (sent.kind === 'video' && sent.scene) updateScene(await api<Scene>(`/scenes/${sent.scene.id}`))
       await refreshMe()
     } catch (err) {
       setError((err as Error).message)
+      putBack()
     } finally {
       setPending((list) => list.filter((item) => item.id !== id))
     }
@@ -1289,6 +1314,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     ? job.assets.map((asset) => ({ key: 'asset-' + asset.id, job: { ...job, assets: [asset] } }))
     : [{ key: 'job-' + job.id, job }])
   // Every image in the gallery as shown, so the lightbox can step through them in order.
+  const failedCount = jobs.filter((job) => job.status === 'failed').length
   const galleryImages = inBin ? [] : visibleJobs.flatMap((job) => job.kind === 'image' && job.status === 'succeeded'
     ? job.assets.map((asset) => ({ jobId: job.id, assetId: asset.id, url: asset.url })) : [])
   const lightboxImages = inBin ? [] : visibleJobs.flatMap((job) => job.kind === 'image' && job.status === 'succeeded' ? job.assets : [])
@@ -1365,6 +1391,11 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
             <span aria-hidden="true">⌕</span>
             <input type="search" aria-label="Search project" value={search} onChange={(event) => setSearch(event.target.value)} />
           </label>
+          {failedCount > 0 && !inBin && (
+            <button className="btn sm ghost bin-action clear-failed" onClick={clearFailed} title="Remove every failed card from the gallery">
+              Clear failed ({failedCount})
+            </button>
+          )}
           <div className="seg flow-view" role="group" aria-label="View">
             <button className={layout === 'batch' ? 'on' : ''} aria-pressed={layout === 'batch'} title="Batch view: each Generate in one row, with its details"
               onClick={() => setLayout('batch')}><span aria-hidden="true">☰</span> Batch</button>
@@ -1463,7 +1494,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
               galleryCards.length === 0 ? <div className="empty">
                 {search.trim() ? 'No matching results.' : inBin ? 'The Bin is empty.' : currentCollection ? 'No media in this collection yet.'
                   : inFavorites ? 'No favorites yet. Press ☆ on an image or video to keep it here.' : 'Your images and videos will appear here.'}
-              </div> : layout === 'grid' ? <GalleryColumns cards={galleryCards} /> : <div className="media-grid flow-batch">{galleryCards}</div>
+              </div> : layout === 'grid' ? <GalleryGrid cards={galleryCards} /> : <div className="media-grid flow-batch">{galleryCards}</div>
             )}
           </>
         )}
@@ -1556,6 +1587,13 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
         </div>
 
         <div className="panel-foot" ref={composerDock}>
+          {(me.platformBudgetPct ?? 0) >= 80 && (
+            <div className={`budget-warning${(me.platformBudgetPct ?? 0) >= 100 ? ' full' : ''}`} role="status">
+              {(me.platformBudgetPct ?? 0) >= 100
+                ? <>Today’s generation budget for the platform is used up. Generating starts again tomorrow. · <span dir="rtl">ميزانية التوليد لليوم خلصت، والتوليد هيرجع بكرة.</span></>
+                : <>Today’s generation budget for the platform is {me.platformBudgetPct}% used. When it runs out, generating stops until tomorrow. · <span dir="rtl">ميزانية التوليد لليوم قربت تخلص.</span></>}
+            </div>
+          )}
           {picked.length > 0 && (
             <div className="pick-bar" role="status">
               <span className="num">{picked.length} image{picked.length > 1 ? 's' : ''} selected · drag {picked.length > 1 ? 'them' : 'it'} into the prompt</span>
@@ -1746,10 +1784,6 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
               </button>
             </div>
             <div className="flow-credit-line small num">
-              <label className="keep-prompt small" title="Keep the prompt after Generate, to make more takes of it">
-                <input type="checkbox" checked={keepPrompt} onChange={(event) => setKeepPrompt(event.target.checked)} />
-                Keep prompt
-              </label>
               <div className="quick-picks" role="group" aria-label="Quick picks">
                 <button type="button" className={`setting-chip pick-chip${openSetting === 'character' ? ' open' : ''}${chosenCharacters.length ? ' set' : ''}`} data-setting="character"
                   aria-expanded={openSetting === 'character'} onClick={() => toggleSetting('character')} title="Add one of your characters">
@@ -1783,54 +1817,11 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   )
 }
 
-function GalleryColumns({ cards }: { cards: ReactElement[] }) {
-  const gallery = useRef<HTMLDivElement>(null)
-  const [count, setCount] = useState(1)
-
-  useLayoutEffect(() => {
-    const element = gallery.current
-    if (!element) return
-    // Match the 280px minimum card width and 12px gutter used by the gallery.
-    const resize = () => setCount(Math.max(1, Math.floor((element.clientWidth + 12) / 292)))
-    resize()
-    const observer = new ResizeObserver(resize)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
-  // A card keeps its column once placed. Placing by position would move every card when a new
-  // one is added at the top, and a moved card is rebuilt (a playing video starts over).
-  const [placed, setPlaced] = useState<{ count: number; columns: Map<string, number> }>({ count: 0, columns: new Map() })
-  const known = placed.count === count ? placed.columns : new Map<string, number>()
-  const sizes = Array.from({ length: count }, () => 0)
-  for (const card of cards) {
-    const column = known.get(String(card.key))
-    if (column !== undefined) sizes[column]++
-  }
-  const assigned = new Map<string, number>()
-  const columns: ReactElement[][] = Array.from({ length: count }, () => [])
-  for (const card of cards) {
-    const key = String(card.key)
-    let column = known.get(key)
-    if (column === undefined) {
-      column = sizes.indexOf(Math.min(...sizes))
-      sizes[column]++
-    }
-    assigned.set(key, column)
-    columns[column].push(card)
-  }
-  useLayoutEffect(() => {
-    const same = placed.count === count && assigned.size === placed.columns.size &&
-      [...assigned].every(([key, column]) => placed.columns.get(key) === column)
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- remember where new cards went
-    if (!same) setPlaced({ count, columns: assigned })
-  })
-
-  return (
-    <div className="media-grid flow-grid" ref={gallery} style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}>
-      {columns.map((column, index) => <div className="flow-grid-column" key={index}>{column}</div>)}
-    </div>
-  )
+// The gallery grid: newest first, left to right, then row by row. A deleted or added card moves
+// the rest along, so there are no gaps. The cards stay in one parent, so a moved card is not
+// rebuilt (a playing video keeps playing).
+function GalleryGrid({ cards }: { cards: ReactElement[] }) {
+  return <div className="media-grid flow-grid">{cards}</div>
 }
 
 type TileProps = {

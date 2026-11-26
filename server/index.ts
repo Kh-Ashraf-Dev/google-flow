@@ -8,7 +8,7 @@ import { bodyLimit } from 'hono/body-limit'
 import { login, logout, requireAdmin, requireUser, type AppEnv } from './auth.ts'
 import { config } from './config.ts'
 import { audit, db, initDb, tx } from './db.ts'
-import { advanceJob, createJobs, getJob, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
+import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
 import { frameAt, joinClips } from './media.ts'
 import { hashBcryptPassword, isBcryptHash, isValidNewPassword } from './passwords.ts'
@@ -99,6 +99,9 @@ api.get('/me', async (c) => {
     balance: await ledger.balance(w),
     spentToday: await ledger.spentSince(w, ledger.startOfToday()),
     allowance: await ledger.dailyAllowance(user.id),
+    // How much of the platform's daily Google budget is used, in percent (no dollar amounts),
+    // so the Studio can warn before generating stops for the day.
+    platformBudgetPct: Math.min(100, Math.round((await googleSpendToday()) / config.dailySpendCapUsd * 100)),
     mock: config.mock,
     pricing: pricingRules(),
     upcoming: UPCOMING_MODELS,
@@ -189,8 +192,23 @@ api.get('/jobs', async (c) => {
       AND EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL AND a.favorite) ORDER BY j.id DESC`, user.id, project.id)
     return c.json((await jobViews(rows)).map((job) => ({ ...job, assets: job.assets.filter((asset) => asset.favorite) })))
   }
-  const rows = await db.all<JobRow>("SELECT j.* FROM jobs j WHERE j.user_id = ? AND j.project_id = ? AND j.status != 'blocked' AND j.dismissed_at IS NULL AND (j.status != 'succeeded' OR EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL)) ORDER BY j.id DESC LIMIT 60", user.id, project.id)
+  // failedSince: failed cards show only if they failed after this time (the page was opened), so
+  // a refresh clears them, like Google Flow. The rows stay for the ledger and admin.
+  const failedSince = Number(c.req.query('failedSince'))
+  const rows = await db.all<JobRow>(`SELECT j.* FROM jobs j WHERE j.user_id = ? AND j.project_id = ? AND j.status != 'blocked' AND j.dismissed_at IS NULL
+    AND (j.status != 'succeeded' OR EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL))
+    AND (j.status != 'failed' OR j.completed_at >= ?) ORDER BY j.id DESC LIMIT 60`,
+  user.id, project.id, Number.isSafeInteger(failedSince) && failedSince > 0 ? failedSince : 0)
   return c.json(await jobViews(rows))
+})
+
+// "Clear failed": removes every failed card of a project from the gallery at once.
+api.post('/jobs/dismiss-failed', async (c) => {
+  const user = c.get('user')
+  const project = await ownProject(user.id, c.req.query('project'))
+  const cleared = await db.run("UPDATE jobs SET dismissed_at = ? WHERE user_id = ? AND project_id = ? AND status = 'failed' AND dismissed_at IS NULL",
+    Date.now(), user.id, project.id)
+  return c.json({ cleared })
 })
 
 // The media a job's prompt used, for Reuse prompt. Items moved to the Bin are left out and counted.

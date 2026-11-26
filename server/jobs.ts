@@ -118,7 +118,7 @@ export async function recordBlocked(userId: number, prompt: string, check: Check
   await audit(userId, 'prompt.blocked', { prompt, by: check.blockedBy, keyword: check.keyword, rules: check.rules.map((r) => r.name) })
 }
 
-async function googleSpendToday(): Promise<number> {
+export async function googleSpendToday(): Promise<number> {
   return (await db.get<{ s: number }>(`SELECT COALESCE(SUM(google_cost_usd), 0) AS s FROM jobs WHERE created_at >= ? AND status IN ('reserved','running','succeeded')`,
     ledger.startOfToday()))!.s
 }

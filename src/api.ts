@@ -31,6 +31,8 @@ export type Me = {
   user: User; balance: number; spentToday: number; allowance: Allowance; mock: boolean; pricing: PricingRule[]
   upcoming: UpcomingModel[]
   imageUpscale: { size: ImageUpscaleSize; credits: number }[]
+  // Percent of the platform's daily Google budget used; generating stops at 100 until tomorrow.
+  platformBudgetPct?: number
 }
 
 // Image upscale: 2K or 4K, by the fast model or the Pro one (finer detail).
