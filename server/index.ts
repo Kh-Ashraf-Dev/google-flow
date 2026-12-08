@@ -17,6 +17,9 @@ import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, type I
 import { mp4Seconds } from './provider.ts'
 import { VOICES, voicePreset, voiceSample, voiceText } from './voices.ts'
 
+// fal.ai models can run only with a fal key (mock mode fakes them).
+const falReady = () => config.mock || !!config.falKey
+
 const app = new Hono<AppEnv>()
 
 app.onError((err, c) => {
@@ -103,8 +106,14 @@ api.get('/me', async (c) => {
     // so the Studio can warn before generating stops for the day.
     platformBudgetPct: Math.min(100, Math.round((await googleSpendToday()) / config.dailySpendCapUsd * 100)),
     mock: config.mock,
-    pricing: pricingRules(),
-    upcoming: UPCOMING_MODELS,
+    // fal models stay locked until FAL_KEY is set (mock mode fakes them, so they stay open there).
+    pricing: falReady() ? pricingRules() : pricingRules().filter((r) => r.caps?.provider !== 'fal.ai'),
+    upcoming: [
+      ...(falReady() ? [] : pricingRules().filter((r) => r.caps?.provider === 'fal.ai').map((r) => ({
+        model_key: r.model_key, label: r.label, kind: r.kind, credits_per_second: r.credits_per_second ?? 0, provider: 'fal.ai', note: 'Not connected',
+      }))),
+      ...UPCOMING_MODELS,
+    ],
     imageUpscale: IMAGE_UPSCALE_SIZES.map((size) => ({ size, credits: imageUpscaleCredits(size) })),
   })
 })

@@ -22,8 +22,9 @@ export type PricingRule = {
   }
 }
 
-// Shown in the model picker, greyed out until the client agrees to them.
-export type UpcomingModel = { model_key: string; label: string; kind: 'video' | 'image'; credits_per_second: number; provider: string }
+// Shown in the model picker, greyed out until the client agrees to them or fal is connected.
+// note says why it's locked: fal models show 'Not connected' until the server has a fal key.
+export type UpcomingModel = { model_key: string; label: string; kind: 'video' | 'image'; credits_per_second: number; provider: string; note?: string }
 
 export type Allowance = { limit: number | null; extra: number; spent: number; remaining: number | null }
 
