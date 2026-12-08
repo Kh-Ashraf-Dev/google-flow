@@ -23,6 +23,17 @@ const falReady = () => config.mock || !!config.falKey
 
 const app = new Hono<AppEnv>()
 
+// Which build of the app is being served: the hashed name of its main script. Every API answer
+// carries it, so a tab still running an older build after a deploy reloads itself (src/api.ts).
+const builtIndex = resolve(import.meta.dirname, '..', 'dist', 'index.html')
+const buildId = existsSync(builtIndex) ? /assets\/(index-[\w-]+\.js)/.exec(readFileSync(builtIndex, 'utf8'))?.[1] ?? '' : ''
+if (buildId) {
+  app.use('/api/*', async (c, next) => {
+    await next()
+    c.header('x-app-build', buildId)
+  })
+}
+
 // The owner's kill switch goes before everything: while locked, nothing else answers.
 app.use('*', siteLock)
 app.get('/owner', (c) => c.html(ownerPage, 200, { 'cache-control': 'no-store', 'x-robots-tag': 'noindex' }))

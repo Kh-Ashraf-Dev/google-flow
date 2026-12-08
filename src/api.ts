@@ -152,6 +152,7 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  reloadIfOutdated(res)
   const json = await res.json().catch(() => ({}))
   // The owner locked the site: reload so the server shows the "contact us" page.
   // (Once a minute at most, so a dev server that doesn't serve that page can't loop.)
@@ -161,6 +162,17 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
   }
   if (!res.ok) throw new ApiError(json.error ?? `Request failed (${res.status})`, res.status)
   return json as T
+}
+
+// After a deploy, a tab that was already open keeps running the old app. The server names its
+// build on every answer; when that isn't this script, reload once (at most once a minute).
+const thisBuild = import.meta.url.split('/').pop() ?? ''
+function reloadIfOutdated(res: Response) {
+  const served = res.headers.get('x-app-build')
+  if (!served || !thisBuild.startsWith('index-') || served === thisBuild) return
+  if (Date.now() - Number(sessionStorage.getItem('buildReload') ?? 0) < 60_000) return
+  sessionStorage.setItem('buildReload', String(Date.now()))
+  window.location.reload()
 }
 
 export async function uploadStudioImage(file: Blob, projectId: number, cropOf?: number): Promise<Job> {
