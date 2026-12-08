@@ -97,6 +97,29 @@ owner.post('/accounts', async (c) => {
   return c.json({ id: row.id }, 201)
 })
 
+// Change a company account's name or email, or set a new password (which signs it out).
+owner.patch('/accounts/:id', async (c) => {
+  const id = Number(c.req.param('id'))
+  const body = await c.req.json<{ name?: unknown; email?: unknown; password?: unknown }>().catch(() => null)
+  const name = typeof body?.name === 'string' ? body.name.trim() : ''
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+  const password = typeof body?.password === 'string' ? body.password : ''
+  if (!Number.isInteger(id) || id < 1) return c.json({ error: 'Account not found' }, 404)
+  if (!name || name.length > 120) return c.json({ error: 'Enter a name' }, 400)
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: 'Enter a valid email address' }, 400)
+  if (password && !isValidNewPassword(password)) return c.json({ error: 'Password: 8 characters or more' }, 400)
+  if (await db.get('SELECT id FROM users WHERE email = ? AND id <> ?', email, id)) {
+    return c.json({ error: 'An account already exists with this email address' }, 409)
+  }
+  const updated = await db.run("UPDATE users SET name = ?, email = ? WHERE id = ? AND role = 'owner'", name, email, id)
+  if (!updated) return c.json({ error: 'Account not found' }, 404)
+  if (password) {
+    await db.run('UPDATE users SET password_hash = ? WHERE id = ?', await hashBcryptPassword(password), id)
+    await db.run('DELETE FROM sessions WHERE user_id = ?', id)
+  }
+  return c.json({ ok: true })
+})
+
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`)
 
 function lockedPage(s: LockState) {
@@ -139,6 +162,9 @@ export const ownerPage = `<!DOCTYPE html>
   .dot{width:10px;height:10px;border-radius:50%}
   .err{color:#f87171;font-size:13px;margin-top:10px;min-height:1em}
   .hidden{display:none}
+  .acct{margin:14px 0;padding:14px;border:1px solid #2c2c2c;border-radius:10px}
+  .acct label:first-child{margin-top:0}
+  h2{font-size:15px;margin:22px 0 4px}
   small{color:#777}
 </style></head>
 <body><div class="box">
@@ -161,6 +187,7 @@ export const ownerPage = `<!DOCTYPE html>
     <h1 style="margin-top:28px">حساب الشركة</h1>
     <small>يدخل من صفحة تسجيل الدخول العادية ويشوف الاستهلاك والفلوس والـ audit log ويعمل حسابات أدمن.</small>
     <div id="accounts"></div>
+    <h2>حساب جديد</h2>
     <label for="aname">الاسم</label><input id="aname">
     <label for="aemail">الإيميل</label><input id="aemail" type="email">
     <label for="apass">الباسورد (8 حروف أو أكتر)</label><input id="apass" type="password" autocomplete="new-password">
@@ -194,8 +221,23 @@ export const ownerPage = `<!DOCTYPE html>
     const list = res.ok ? await res.json() : []
     $('accounts').innerHTML = ''
     for (const a of list) {
-      const p = document.createElement('p'); p.style.margin = '8px 0'
-      p.textContent = a.name + ' — ' + a.email; $('accounts').append(p)
+      const box = document.createElement('div'); box.className = 'acct'
+      const field = (label, value, type) => {
+        const l = document.createElement('label'); l.textContent = label
+        const i = document.createElement('input'); i.value = value; if (type) { i.type = type; i.autocomplete = 'new-password' }
+        box.append(l, i); return i
+      }
+      const n = field('الاسم', a.name), e = field('الإيميل', a.email), p = field('باسورد جديد (سيبه فاضي لو مش عايز تغيره)', '', 'password')
+      const save = document.createElement('button'); save.textContent = 'حفظ التعديل'; save.style.background = '#333'; save.style.color = '#eee'
+      save.onclick = async () => {
+        $('err').textContent = ''
+        const res = await fetch('/api/owner/accounts/' + a.id, { method: 'PATCH', headers: { 'x-owner-key': key, 'content-type': 'application/json' },
+          body: JSON.stringify({ name: n.value, email: e.value, password: p.value }) })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok) { $('err').textContent = json.error || 'Failed'; return }
+        accounts()
+      }
+      box.append(save); $('accounts').append(box)
     }
   }
   $('create').onclick = async () => {
