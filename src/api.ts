@@ -1,4 +1,4 @@
-export type User = { id: number; name: string; email: string; role: 'employee' | 'admin'; department: string | null }
+export type User = { id: number; name: string; email: string; role: 'employee' | 'leader' | 'admin' | 'owner'; department: string | null }
 
 export type PricingRule = {
   model_key: string

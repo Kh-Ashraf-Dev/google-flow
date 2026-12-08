@@ -5,14 +5,14 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { login, logout, requireAdmin, requireUser, type AppEnv } from './auth.ts'
+import { login, logout, requireAdmin, requireRole, requireUser, type AppEnv } from './auth.ts'
 import { config } from './config.ts'
 import { audit, db, initDb, tx } from './db.ts'
 import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
 import { initLock, owner, ownerPage, siteLock } from './lock.ts'
 import { frameAt, joinClips } from './media.ts'
-import { hashBcryptPassword, isBcryptHash, isValidNewPassword } from './passwords.ts'
+import { hashBcryptPassword, isValidNewPassword } from './passwords.ts'
 import { checkPrompt } from './policy.ts'
 import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, type ImageUpscaleSize, normalize, pricingRules, UPCOMING_MODELS, upscaleOptions, type GenerationParams, type Resolution } from './pricing.ts'
 import { mp4Seconds } from './provider.ts'
@@ -53,6 +53,13 @@ app.post('/api/logout', async (c) => {
 
 const api = new Hono<AppEnv>()
 api.use('*', requireUser)
+// The owner company's account only reads usage: it can't generate or open anyone's media.
+api.use('*', async (c, next) => {
+  if (c.get('user').role === 'owner' && c.req.path !== '/api/me' && !c.req.path.startsWith('/api/company/')) {
+    return c.json({ error: 'Not available for this account' }, 403)
+  }
+  await next()
+})
 
 // Real clip length for the timeline. Files never change, so each is read once.
 const secondsCache = new Map<string, number | null>()
@@ -763,7 +770,7 @@ async function validDepartmentId(id: unknown): Promise<boolean> {
 admin.get('/overview', async (c) => {
   const today = ledger.startOfToday()
   const org = await ledger.orgWalletId()
-  const users = await db.all<{ id: number }>(`SELECT u.id, u.name, u.email, u.role, u.disabled, u.department_id AS "departmentId", d.name AS department FROM users u LEFT JOIN departments d ON d.id = u.department_id ORDER BY u.name`)
+  const users = await db.all<{ id: number }>(`SELECT u.id, u.name, u.email, u.role, u.disabled, u.department_id AS "departmentId", d.name AS department FROM users u LEFT JOIN departments d ON d.id = u.department_id WHERE u.role <> 'owner' ORDER BY u.name`)
   const jobsToday = await db.all<{ status: string; n: number }>('SELECT status, COUNT(*) AS n FROM jobs WHERE created_at >= ? GROUP BY status', today)
   const google = (await db.get<{ s: number }>("SELECT COALESCE(SUM(google_cost_usd), 0) AS s FROM jobs WHERE created_at >= ? AND status IN ('reserved','running','succeeded')", today))!
   const recent = await db.all<JobRow & { user_name: string }>(`SELECT j.*, u.name AS user_name FROM jobs j JOIN users u ON u.id = j.user_id ORDER BY j.id DESC LIMIT 25`)
@@ -824,8 +831,8 @@ admin.post('/users', async (c) => {
   const body = await c.req.json<{
     name?: unknown
     email?: unknown
-    credential?: unknown
-    credentialType?: unknown
+    password?: unknown
+    role?: unknown
     limit?: unknown
     departmentId?: unknown
   }>().catch(() => null)
@@ -838,7 +845,10 @@ admin.post('/users', async (c) => {
     return c.json({ error: 'Enter a valid email address' }, 400)
   }
 
-  const { credential, credentialType, limit = null, departmentId = null } = body
+  const { password, role = 'employee', limit = null, departmentId = null } = body
+  // Admins make employees and department leaders; only the owner company makes admins.
+  if (role !== 'employee' && role !== 'leader') return c.json({ error: 'Choose Employee or Department leader' }, 400)
+  if (role === 'leader' && departmentId === null) return c.json({ error: 'A department leader needs a department' }, 400)
   if (limit !== null && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 2147483647)) {
     return c.json({ error: 'Enter a positive whole number of credits, or leave the limit blank' }, 400)
   }
@@ -846,25 +856,19 @@ admin.post('/users', async (c) => {
     return c.json({ error: 'Select an existing department' }, 400)
   }
 
-  if (typeof credential !== 'string' || (credentialType !== 'password' && credentialType !== 'bcrypt')) {
-    return c.json({ error: 'Enter a password or an existing bcrypt hash' }, 400)
-  }
-  if (credentialType === 'password' && !isValidNewPassword(credential)) {
+  if (typeof password !== 'string' || !isValidNewPassword(password)) {
     return c.json({ error: 'Passwords must have at least 8 characters and use at most 72 UTF-8 bytes' }, 400)
   }
-  if (credentialType === 'bcrypt' && !isBcryptHash(credential.trim())) {
-    return c.json({ error: 'Enter a valid bcrypt hash with cost 04 through 14' }, 400)
-  }
 
-  const passwordHash = credentialType === 'bcrypt' ? credential.trim() : await hashBcryptPassword(credential)
+  const passwordHash = await hashBcryptPassword(password)
   const user = await tx(async () => {
     const created = await db.get<{ id: number }>(`
       INSERT INTO users (name, email, password_hash, role, department_id, daily_limit)
-      VALUES (?, ?, ?, 'employee', ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id
-    `, name, email, passwordHash, departmentId, limit)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING RETURNING id
+    `, name, email, passwordHash, role, departmentId, limit)
     if (!created) return null
     await ledger.userWalletId(created.id)
-    await audit(c.get('user').id, 'user.created', { userId: created.id, limit, departmentId })
+    await audit(c.get('user').id, 'user.created', { userId: created.id, role, limit, departmentId })
     return created
   })
   if (!user) return c.json({ error: 'An account already exists with this email address' }, 409)
@@ -884,12 +888,28 @@ admin.post('/users/:id/department', async (c) => {
   }
 
   const found = await tx(async () => {
-    const updated = await db.run('UPDATE users SET department_id = ? WHERE id = ?', departmentId, userId)
+    const updated = await db.run(`UPDATE users SET department_id = ? WHERE id = ? AND role <> 'owner'
+      AND (role <> 'leader' OR ?::int IS NOT NULL)`, departmentId, userId, departmentId)
     if (!updated) return false
     await audit(c.get('user').id, 'user.department_changed', { userId, departmentId })
     return true
   })
-  if (!found) return c.json({ error: 'Account not found' }, 404)
+  if (!found) return c.json({ error: 'Account not found, or a department leader without a department' }, 404)
+  return c.json({ ok: true })
+})
+
+// Make an employee a department leader, or back.
+admin.post('/users/:id/role', async (c) => {
+  const userId = Number(c.req.param('id'))
+  const body = await c.req.json<{ role?: unknown }>().catch(() => null)
+  const role = body?.role
+  if (!Number.isInteger(userId) || userId < 1 || userId > 2147483647 || (role !== 'employee' && role !== 'leader')) {
+    return c.json({ error: 'Choose Employee or Department leader' }, 400)
+  }
+  const updated = await db.run(`UPDATE users SET role = ? WHERE id = ? AND role IN ('employee','leader')
+    AND (? = 'employee' OR department_id IS NOT NULL)`, role, userId, role)
+  if (!updated) return c.json({ error: 'Give this person a department first' }, 400)
+  await audit(c.get('user').id, 'user.role_changed', { userId, role })
   return c.json({ ok: true })
 })
 
@@ -906,7 +926,7 @@ admin.post('/users/:id/password', async (c) => {
 
   const passwordHash = await hashBcryptPassword(body.password)
   const found = await tx(async () => {
-    const updated = await db.run("UPDATE users SET password_hash = ? WHERE id = ? AND role = 'employee'", passwordHash, userId)
+    const updated = await db.run("UPDATE users SET password_hash = ? WHERE id = ? AND role IN ('employee','leader')", passwordHash, userId)
     if (!updated) return false
     await db.run('DELETE FROM sessions WHERE user_id = ?', userId)
     await audit(c.get('user').id, 'user.password_reset', { userId })
@@ -925,7 +945,7 @@ admin.post('/users/:id/status', async (c) => {
 
   const { disabled } = body
   const found = await tx(async () => {
-    const user = await db.get<{ disabled: boolean }>("SELECT disabled FROM users WHERE id = ? AND role = 'employee' FOR UPDATE", userId)
+    const user = await db.get<{ disabled: boolean }>("SELECT disabled FROM users WHERE id = ? AND role IN ('employee','leader') FOR UPDATE", userId)
     if (!user) return false
     if (user.disabled === disabled) return true
 
@@ -941,18 +961,19 @@ admin.post('/users/:id/status', async (c) => {
 admin.post('/users/:id/limit', async (c) => {
   const { limit } = await c.req.json<{ limit: number | null }>()
   const value = limit == null || !(limit > 0) ? null : Math.round(limit)
-  await db.run('UPDATE users SET daily_limit = ? WHERE id = ?', value, Number(c.req.param('id')))
+  await db.run("UPDATE users SET daily_limit = ? WHERE id = ? AND role <> 'owner'", value, Number(c.req.param('id')))
   await audit(c.get('user').id, 'limit.changed', { userId: Number(c.req.param('id')), limit: value })
   return c.json({ ok: true })
 })
 
-// Who spent what over a period: the answer to "who is using up the credits?"
-admin.get('/report', async (c) => {
-  const days = [1, 7, 30].includes(Number(c.req.query('days'))) ? Number(c.req.query('days')) : 7
+// Who spent what over a period: the answer to "who is using up the credits?" With a
+// department, only its people (the leader's view). The owner company's accounts never show.
+async function usageReport(daysParam: unknown, departmentId?: number) {
+  const days = [1, 7, 30].includes(Number(daysParam)) ? Number(daysParam) : 7
   const since = days === 1 ? ledger.startOfToday() : Date.now() - days * 24 * 60 * 60 * 1000
   // $1 is reused for every "since".
   const rows = await db.all<{ credits: number; googleUsd: number; department: string | null }>(`
-    SELECT u.id, u.name, d.name AS department, u.daily_limit AS "dailyLimit",
+    SELECT u.id, u.name, u.role, d.name AS department, u.daily_limit AS "dailyLimit",
       COALESCE((SELECT -SUM(e.amount) FROM ledger_entries e JOIN wallets w ON w.id = e.wallet_id
         WHERE w.owner_type = 'user' AND w.owner_id = u.id AND e.type IN ('reserve','commit','refund') AND e.created_at >= $1), 0) AS credits,
       COALESCE((SELECT SUM(j.google_cost_usd) FROM jobs j WHERE j.user_id = u.id AND j.status = 'succeeded' AND j.created_at >= $1), 0) AS "googleUsd",
@@ -963,12 +984,15 @@ admin.get('/report', async (c) => {
       (SELECT COUNT(*) FROM topup_requests t WHERE t.user_id = u.id AND t.created_at >= $1) AS requests,
       (SELECT MAX(j.created_at) FROM jobs j WHERE j.user_id = u.id) AS "lastActive"
     FROM users u LEFT JOIN departments d ON d.id = u.department_id
-    ORDER BY credits DESC, u.name`, since)
+    WHERE u.role <> 'owner' AND ($2::int IS NULL OR u.department_id = $2)
+    ORDER BY credits DESC, u.name`, since, departmentId ?? null)
   const total = rows.reduce((s, r) => s + r.credits, 0)
   const teams: Record<string, number> = {}
   for (const r of rows) teams[r.department ?? '—'] = (teams[r.department ?? '—'] ?? 0) + r.credits
-  return c.json({ days, total, googleUsd: rows.reduce((s, r) => s + r.googleUsd, 0), people: rows, teams })
-})
+  return { days, total, googleUsd: rows.reduce((s, r) => s + r.googleUsd, 0), people: rows, teams }
+}
+
+admin.get('/report', async (c) => c.json(await usageReport(c.req.query('days'))))
 
 admin.get('/policy', async (c) => c.json({
   rules: await db.all('SELECT * FROM policy_rules ORDER BY id'),
@@ -998,6 +1022,87 @@ admin.post('/policy/rules/:id', async (c) => {
 })
 
 api.route('/admin', admin)
+
+// ---------- department leader ----------
+// A link between a department and the admins: sees the team's usage and credit requests and
+// sets daily limits. Approving requests and giving credits stay with the admins.
+const leader = new Hono<AppEnv>()
+leader.use('*', requireRole('leader', 'Department leaders only'))
+
+leader.get('/overview', async (c) => {
+  const deptId = c.get('user').department_id
+  if (deptId == null) return c.json({ error: 'Your account has no department yet. Ask an admin.' }, 400)
+  const people = await db.all<{ id: number }>(`SELECT id, name, email, role, disabled FROM users
+    WHERE department_id = ? AND role IN ('employee','leader') ORDER BY name`, deptId)
+  return c.json({
+    department: c.get('user').department,
+    people: await Promise.all(people.map(async (u) => ({
+      ...u, balance: await ledger.balance(await ledger.userWalletId(u.id)), allowance: await ledger.dailyAllowance(u.id),
+    }))),
+    requests: await db.all(`SELECT t.id, t.user_id, t.amount, t.reason, t.status, t.created_at, u.name FROM topup_requests t
+      JOIN users u ON u.id = t.user_id WHERE u.department_id = ? AND u.role <> 'owner' ORDER BY t.id DESC LIMIT 30`, deptId),
+    report: await usageReport(c.req.query('days'), deptId),
+  })
+})
+
+leader.post('/users/:id/limit', async (c) => {
+  const me = c.get('user')
+  const userId = Number(c.req.param('id'))
+  const { limit } = await c.req.json<{ limit: number | null }>()
+  const value = limit == null || !(limit > 0) ? null : Math.round(limit)
+  // Only their own team's employees, never their own limit.
+  const updated = await db.run(`UPDATE users SET daily_limit = ? WHERE id = ? AND id <> ? AND role = 'employee'
+    AND department_id IS NOT NULL AND department_id = ?`, value, userId, me.id, me.department_id)
+  if (!updated) return c.json({ error: 'You can set limits only for employees in your department' }, 403)
+  await audit(me.id, 'limit.changed', { userId, limit: value })
+  return c.json({ ok: true })
+})
+
+api.route('/leader', leader)
+
+// ---------- owner company ----------
+// The company that runs the platform: usage, money and the audit log, and admin accounts.
+const company = new Hono<AppEnv>()
+company.use('*', requireRole('owner', 'Not available for this account'))
+
+company.get('/overview', async (c) => {
+  const today = ledger.startOfToday()
+  const google = (await db.get<{ s: number }>("SELECT COALESCE(SUM(google_cost_usd), 0) AS s FROM jobs WHERE created_at >= ? AND status IN ('reserved','running','succeeded')", today))!
+  return c.json({
+    pool: await ledger.balance(await ledger.orgWalletId()),
+    spentToday: await ledger.spentSince(null, today),
+    googleUsdToday: google.s,
+    dailySpendCapUsd: config.dailySpendCapUsd,
+    report: await usageReport(c.req.query('days')),
+    admins: await db.all(`SELECT id, name, email, disabled FROM users WHERE role = 'admin' ORDER BY name`),
+    audit: await db.all(`SELECT a.id, a.action, a.details, a.created_at AS "createdAt", u.name FROM audit_logs a
+      LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.id DESC LIMIT 200`),
+  })
+})
+
+company.post('/admins', async (c) => {
+  const body = await c.req.json<{ name?: unknown; email?: unknown; password?: unknown }>().catch(() => null)
+  const name = typeof body?.name === 'string' ? body.name.trim() : ''
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+  if (!name || name.length > 120) return c.json({ error: 'Enter a name of up to 120 characters' }, 400)
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: 'Enter a valid email address' }, 400)
+  if (typeof body?.password !== 'string' || !isValidNewPassword(body.password)) {
+    return c.json({ error: 'Passwords must have at least 8 characters and use at most 72 UTF-8 bytes' }, 400)
+  }
+  const passwordHash = await hashBcryptPassword(body.password)
+  const created = await tx(async () => {
+    const row = await db.get<{ id: number }>(`INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')
+      ON CONFLICT (email) DO NOTHING RETURNING id`, name, email, passwordHash)
+    if (!row) return null
+    await ledger.userWalletId(row.id)
+    await audit(c.get('user').id, 'admin.created', { userId: row.id })
+    return row
+  })
+  if (!created) return c.json({ error: 'An account already exists with this email address' }, 409)
+  return c.json({ id: created.id }, 201)
+})
+
+api.route('/company', company)
 app.route('/api', api)
 
 // Media is only served to signed-in users: the owner, or an admin.

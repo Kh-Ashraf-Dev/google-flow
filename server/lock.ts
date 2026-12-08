@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { Context, MiddlewareHandler } from 'hono'
 import { Hono } from 'hono'
 import { config } from './config.ts'
-import { db } from './db.ts'
+import { audit, db } from './db.ts'
+import { hashBcryptPassword, isValidNewPassword } from './passwords.ts'
 
 // The site owner's kill switch. Only whoever holds OWNER_KEY (a Fly secret, never given to
 // the client) can open /owner and lock or unlock the whole site. Client admins can't see it.
@@ -78,6 +79,24 @@ owner.post('/status', async (c) => {
   return c.json(state)
 })
 
+// The owner company's sign-in accounts (role owner): they see usage, money and the audit log
+// and make admins. Only made here, so the client's admins can't make or see them.
+owner.get('/accounts', async (c) => c.json(await db.all("SELECT id, name, email, disabled FROM users WHERE role = 'owner' ORDER BY id")))
+
+owner.post('/accounts', async (c) => {
+  const body = await c.req.json<{ name?: unknown; email?: unknown; password?: unknown }>().catch(() => null)
+  const name = typeof body?.name === 'string' ? body.name.trim() : ''
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+  if (!name || name.length > 120) return c.json({ error: 'Enter a name' }, 400)
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: 'Enter a valid email address' }, 400)
+  if (typeof body?.password !== 'string' || !isValidNewPassword(body.password)) return c.json({ error: 'Password: 8 characters or more' }, 400)
+  const row = await db.get<{ id: number }>(`INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'owner')
+    ON CONFLICT (email) DO NOTHING RETURNING id`, name, email, await hashBcryptPassword(body.password))
+  if (!row) return c.json({ error: 'An account already exists with this email address' }, 409)
+  await audit(null, 'owner.account_created', { userId: row.id })
+  return c.json({ id: row.id }, 201)
+})
+
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`)
 
 function lockedPage(s: LockState) {
@@ -139,6 +158,13 @@ export const ownerPage = `<!DOCTYPE html>
     <button id="toggle"></button>
     <button class="primary" id="save" style="background:#333;color:#eee">حفظ الرسالة فقط</button>
     <p><small id="updated"></small></p>
+    <h1 style="margin-top:28px">حساب الشركة</h1>
+    <small>يدخل من صفحة تسجيل الدخول العادية ويشوف الاستهلاك والفلوس والـ audit log ويعمل حسابات أدمن.</small>
+    <div id="accounts"></div>
+    <label for="aname">الاسم</label><input id="aname">
+    <label for="aemail">الإيميل</label><input id="aemail" type="email">
+    <label for="apass">الباسورد (8 حروف أو أكتر)</label><input id="apass" type="password" autocomplete="new-password">
+    <button class="primary" id="create">عمل حساب للشركة</button>
   </div>
   <div class="err" id="err"></div>
 </div>
@@ -160,7 +186,26 @@ export const ownerPage = `<!DOCTYPE html>
     $('message').value = s.message; $('contact').value = s.contact
     $('toggle').textContent = s.locked ? 'إعادة تشغيل الموقع' : 'قفل الموقع (Deactivate)'
     $('toggle').className = s.locked ? 'unlock' : 'lock'
+    accounts()
     $('updated').textContent = s.updatedAt ? 'آخر تغيير: ' + new Date(s.updatedAt).toLocaleString() : ''
+  }
+  async function accounts() {
+    const res = await fetch('/api/owner/accounts', { headers: { 'x-owner-key': key } })
+    const list = res.ok ? await res.json() : []
+    $('accounts').innerHTML = ''
+    for (const a of list) {
+      const p = document.createElement('p'); p.style.margin = '8px 0'
+      p.textContent = a.name + ' — ' + a.email; $('accounts').append(p)
+    }
+  }
+  $('create').onclick = async () => {
+    $('err').textContent = ''
+    const res = await fetch('/api/owner/accounts', { method: 'POST', headers: { 'x-owner-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: $('aname').value, email: $('aemail').value, password: $('apass').value }) })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok) { $('err').textContent = json.error || 'Failed'; return }
+    $('aname').value = $('aemail').value = $('apass').value = ''
+    accounts()
   }
   async function run(fn) { $('err').textContent = ''; try { show(await fn()) } catch (e) { $('err').textContent = e.message } }
   $('enter').onclick = () => { key = $('key').value; sessionStorage.setItem('ownerKey', key); run(() => call('GET')) }
