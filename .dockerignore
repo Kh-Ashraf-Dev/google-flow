@@ -8,3 +8,5 @@ recordings
 .claude
 *.log
 secrets
+docs
+pitch
