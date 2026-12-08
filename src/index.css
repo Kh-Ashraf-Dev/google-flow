@@ -1140,3 +1140,28 @@ button.voice-option { padding: 8px 10px; color: inherit; font: inherit; text-ali
 /* Character cards. */
 .character-card { transition: transform .18s, border-color .18s; }
 .character-card:hover { transform: translateY(-2px); }
+
+/* Admin, department and company pages: tabs, and tables that scroll sideways instead of squeezing. */
+.tabs { align-self: flex-start; flex-wrap: wrap; }
+.tabs button { display: inline-flex; align-items: center; gap: 6px; }
+.tab-count { font-size: 11px; padding: 0 6px; }
+.card-head { margin-bottom: 10px; }
+.table-wrap { overflow-x: auto; margin: 0 -2px; padding: 0 2px; }
+.table-wrap .table { min-width: 640px; }
+.people-table { min-width: 1080px !important; }
+.nowrap { white-space: nowrap; }
+.ellipsis { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.input.input-sm { min-height: 32px; padding: 4px 8px; }
+.request-row { gap: 12px; flex-wrap: wrap; border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.policy-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 960px) { .policy-grid { grid-template-columns: 1fr; } }
+
+/* Small screens: the page links move to their own row under the logo, credits and sign-out. */
+@media (max-width: 720px) {
+  .topbar:not(.flow-header) { height: auto; flex-wrap: wrap; row-gap: 8px; padding: 10px 12px; }
+  .topbar:not(.flow-header) .logo > div { display: none; }
+  .topbar:not(.flow-header) .logo-img { height: 34px; }
+  .topbar:not(.flow-header) > .badge { display: none; }
+  .topbar:not(.flow-header) .nav { order: 10; width: 100%; margin-left: 0; overflow-x: auto; scrollbar-width: none; }
+  .topbar:not(.flow-header) .nav a { white-space: nowrap; padding: 6px 12px; }
+}

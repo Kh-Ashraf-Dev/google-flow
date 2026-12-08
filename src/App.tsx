@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError, fmt, type Me } from './api.ts'
 import { Admin } from './pages/Admin.tsx'
+import { Company } from './pages/Company.tsx'
+import { Department } from './pages/Department.tsx'
 import { Home } from './pages/Home.tsx'
 import { Login } from './pages/Login.tsx'
 import { Studio } from './pages/Studio.tsx'
@@ -12,7 +14,7 @@ export type StudioFilter = 'all' | 'image' | 'video' | 'uploads' | 'favorites' |
 export type StudioView = { filter: StudioFilter; collectionId: number | null; sceneId: number | null; clipId?: number | null }
 
 type Route =
-  | { page: 'home' | 'usage' | 'admin' }
+  | { page: 'home' | 'usage' | 'admin' | 'department' }
   | { page: 'project'; projectId: number; view: StudioView }
 
 const FILTER_PATHS: Record<string, StudioFilter> = {
@@ -30,7 +32,7 @@ export function studioPath(projectId: number, view: Partial<StudioView>) {
 
 function currentRoute(): Route {
   const p = window.location.pathname.replace(/\/+$/, '')
-  if (p === '/usage' || p === '/admin') return { page: p.slice(1) as 'usage' | 'admin' }
+  if (p === '/usage' || p === '/admin' || p === '/department') return { page: p.slice(1) as 'usage' | 'admin' | 'department' }
   const m = /^\/project\/(\d+)(?:\/(scene|collection|clip)\/(\d+)|\/([a-z]+))?$/.exec(p)
   if (m) {
     const view: StudioView = { filter: 'all', collectionId: null, sceneId: null }
@@ -78,10 +80,31 @@ export default function App() {
   if (me === undefined) return null
   if (me === null) return <Login onDone={refreshMe} />
 
-  const isAdmin = me.user.role === 'admin'
-  const page = route.page === 'admin' && !isAdmin ? 'home' : route.page
   const initials = me.user.name.split(' ').map((p) => p[0]).join('').slice(0, 2)
   const signOut = async () => { await api('/logout', {}); setMe(null) }
+
+  // The owner company's account sees only its usage overview.
+  if (me.user.role === 'owner') {
+    return (
+      <>
+        <header className="topbar">
+          <div className="logo">
+            <img className="logo-img" src="/awqaf-logo.png" alt="The Ministry of Awqaf of Egypt" />
+            <div><b>Studio</b><small>Ministry Media Office</small></div>
+          </div>
+          <div className="spacer" />
+          <span className="badge">COMPANY</span>
+          <div className="avatar" title={me.user.email}>{initials}</div>
+          <button className="btn ghost sm" onClick={signOut}>Sign out</button>
+        </header>
+        <Company />
+      </>
+    )
+  }
+
+  const isAdmin = me.user.role === 'admin'
+  const isLeader = me.user.role === 'leader'
+  const page = (route.page === 'admin' && !isAdmin) || (route.page === 'department' && !isLeader) ? 'home' : route.page
 
   return (
     <>
@@ -101,6 +124,7 @@ export default function App() {
               <summary className="icon-btn" title="Studio menu" aria-label="Studio menu">⋮</summary>
               <div className="flow-menu">
                 <button className="btn sm ghost" onClick={() => navigate('/usage')}>Usage &amp; credits</button>
+                {isLeader && <button className="btn sm ghost" onClick={() => navigate('/department')}>Department</button>}
                 {isAdmin && <button className="btn sm ghost" onClick={() => navigate('/admin')}>Admin</button>}
                 <button className="btn sm ghost" onClick={signOut}>Sign out</button>
               </div>
@@ -110,6 +134,7 @@ export default function App() {
           <nav className="nav">
             <a className={page === 'home' ? 'on' : ''} onClick={() => navigate('/')}>Projects</a>
             <a className={page === 'usage' ? 'on' : ''} onClick={() => navigate('/usage')}>Usage &amp; credits</a>
+            {isLeader && <a className={page === 'department' ? 'on' : ''} onClick={() => navigate('/department')}>Department</a>}
             {isAdmin && <a className={page === 'admin' ? 'on' : ''} onClick={() => navigate('/admin')}>Admin</a>}
           </nav>
         )}
@@ -117,7 +142,7 @@ export default function App() {
         <div className="credits-pill num" title="Your credit balance">
           <span>{fmt(me.balance)} credits</span>
         </div>
-        <span className="badge">{isAdmin ? 'ADMIN' : me.user.department?.toUpperCase()}</span>
+        <span className="badge">{isAdmin ? 'ADMIN' : isLeader ? `${me.user.department?.toUpperCase() ?? ''} LEAD` : me.user.department?.toUpperCase()}</span>
         <div className="avatar" title={me.user.email}>{initials}</div>
         {page !== 'project' && <button className="btn ghost sm" onClick={signOut}>Sign out</button>}
       </header>
@@ -125,6 +150,7 @@ export default function App() {
       {route.page === 'project' && <Studio key={route.projectId} me={me} refreshMe={refreshMe} navigate={navigate} projectId={route.projectId} view={route.view} />}
       {page === 'usage' && <Usage me={me} refreshMe={refreshMe} navigate={navigate} />}
       {page === 'admin' && <Admin me={me} refreshMe={refreshMe} navigate={navigate} />}
+      {page === 'department' && <Department me={me} refreshMe={refreshMe} navigate={navigate} />}
     </>
   )
 }

@@ -79,7 +79,7 @@ const VIDEO_RATES: Record<string, Partial<Record<Resolution, { usd: number; cred
 export const UPCOMING_MODELS = [
   { model_key: 'kling-3-pro', label: 'Kling 3 Pro', kind: 'video', credits_per_second: 2, provider: 'fal.ai' },
   { model_key: 'kling-3-pro-audio', label: 'Kling 3 Pro with audio', kind: 'video', credits_per_second: 3, provider: 'fal.ai' },
-  { model_key: 'seedance-2-fast', label: 'Seedance 2.0 Fast', kind: 'video', credits_per_second: 3, provider: 'fal.ai' },
+  { model_key: 'seedance-2-fast', label: 'Seedance 2.0 Fast', kind: 'video', credits_per_second: 4, provider: 'fal.ai' },
   { model_key: 'seedance-2', label: 'Seedance 2.0', kind: 'video', credits_per_second: 4, provider: 'fal.ai' },
 ] as const
 

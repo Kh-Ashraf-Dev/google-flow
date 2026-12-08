@@ -8,7 +8,9 @@ export type User = {
   id: number
   name: string
   email: string
-  role: 'employee' | 'admin'
+  // leader: a department's lead (sees their team). owner: the company running the platform
+  // (sees usage, money and the audit log, and makes admins).
+  role: 'employee' | 'leader' | 'admin' | 'owner'
   department_id: number | null
   department: string | null
 }
@@ -50,7 +52,9 @@ export const requireUser: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next()
 }
 
-export const requireAdmin: MiddlewareHandler<AppEnv> = async (c, next) => {
-  if (c.get('user').role !== 'admin') return c.json({ error: 'Admins only' }, 403)
+export const requireRole = (role: User['role'], error: string): MiddlewareHandler<AppEnv> => async (c, next) => {
+  if (c.get('user').role !== role) return c.json({ error }, 403)
   await next()
 }
+
+export const requireAdmin = requireRole('admin', 'Admins only')

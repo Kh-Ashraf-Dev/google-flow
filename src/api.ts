@@ -1,4 +1,4 @@
-export type User = { id: number; name: string; email: string; role: 'employee' | 'admin'; department: string | null }
+export type User = { id: number; name: string; email: string; role: 'employee' | 'leader' | 'admin' | 'owner'; department: string | null }
 
 export type PricingRule = {
   model_key: string
@@ -22,8 +22,9 @@ export type PricingRule = {
   }
 }
 
-// Shown in the model picker, greyed out until the client agrees to them.
-export type UpcomingModel = { model_key: string; label: string; kind: 'video' | 'image'; credits_per_second: number; provider: string }
+// Shown in the model picker, greyed out until the client agrees to them or fal is connected.
+// note says why it's locked: fal models show 'Not connected' until the server has a fal key.
+export type UpcomingModel = { model_key: string; label: string; kind: 'video' | 'image'; credits_per_second: number; provider: string; note?: string }
 
 export type Allowance = { limit: number | null; extra: number; spent: number; remaining: number | null }
 
@@ -151,9 +152,27 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  reloadIfOutdated(res)
   const json = await res.json().catch(() => ({}))
+  // The owner locked the site: reload so the server shows the "contact us" page.
+  // (Once a minute at most, so a dev server that doesn't serve that page can't loop.)
+  if (res.status === 503 && json.locked && Date.now() - Number(sessionStorage.getItem('lockReload') ?? 0) > 60_000) {
+    sessionStorage.setItem('lockReload', String(Date.now()))
+    window.location.reload()
+  }
   if (!res.ok) throw new ApiError(json.error ?? `Request failed (${res.status})`, res.status)
   return json as T
+}
+
+// After a deploy, a tab that was already open keeps running the old app. The server names its
+// build on every answer; when that isn't this script, reload once (at most once a minute).
+const thisBuild = import.meta.url.split('/').pop() ?? ''
+function reloadIfOutdated(res: Response) {
+  const served = res.headers.get('x-app-build')
+  if (!served || !thisBuild.startsWith('index-') || served === thisBuild) return
+  if (Date.now() - Number(sessionStorage.getItem('buildReload') ?? 0) < 60_000) return
+  sessionStorage.setItem('buildReload', String(Date.now()))
+  window.location.reload()
 }
 
 export async function uploadStudioImage(file: Blob, projectId: number, cropOf?: number): Promise<Job> {

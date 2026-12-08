@@ -1260,7 +1260,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     ]
     return { key: p.model_key, label: p.label, price: modelPrice(p), tags, blocked }
   }).concat((me.upcoming ?? []).filter((p) => p.kind === kind).map((p) => ({
-    key: p.model_key, label: p.label, price: `${p.credits_per_second} cr/s`, tags: [p.provider], blocked: 'After agreement',
+    key: p.model_key, label: p.label, price: `${p.credits_per_second} cr/s`, tags: [p.provider], blocked: p.note ?? 'After agreement',
   })))
   // One short line under the tray says what the attached items will make.
   const attachHint = (() => {
