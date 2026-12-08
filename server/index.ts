@@ -10,6 +10,7 @@ import { config } from './config.ts'
 import { audit, db, initDb, tx } from './db.ts'
 import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
+import { initLock, owner, ownerPage, siteLock } from './lock.ts'
 import { frameAt, joinClips } from './media.ts'
 import { hashBcryptPassword, isBcryptHash, isValidNewPassword } from './passwords.ts'
 import { checkPrompt } from './policy.ts'
@@ -21,6 +22,11 @@ import { VOICES, voicePreset, voiceSample, voiceText } from './voices.ts'
 const falReady = () => config.mock || !!config.falKey
 
 const app = new Hono<AppEnv>()
+
+// The owner's kill switch goes before everything: while locked, nothing else answers.
+app.use('*', siteLock)
+app.get('/owner', (c) => c.html(ownerPage, 200, { 'cache-control': 'no-store', 'x-robots-tag': 'noindex' }))
+app.route('/api/owner', owner)
 
 app.onError((err, c) => {
   if (err instanceof JobError || err instanceof ledger.InsufficientCredits) return c.json({ error: err.message }, 400)
@@ -1068,6 +1074,7 @@ if (existsSync(dist)) {
 }
 
 await initDb()
+await initLock()
 await loadPricing()
 const recovered = await recoverInterruptedJobs()
 if (recovered) console.log(`Refunded ${recovered} job(s) interrupted by the last restart`)

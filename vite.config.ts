@@ -9,6 +9,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:8787',
       '/media': 'http://localhost:8787',
+      '/owner': 'http://localhost:8787',
     },
   },
 })

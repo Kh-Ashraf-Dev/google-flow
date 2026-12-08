@@ -153,6 +153,12 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const json = await res.json().catch(() => ({}))
+  // The owner locked the site: reload so the server shows the "contact us" page.
+  // (Once a minute at most, so a dev server that doesn't serve that page can't loop.)
+  if (res.status === 503 && json.locked && Date.now() - Number(sessionStorage.getItem('lockReload') ?? 0) > 60_000) {
+    sessionStorage.setItem('lockReload', String(Date.now()))
+    window.location.reload()
+  }
   if (!res.ok) throw new ApiError(json.error ?? `Request failed (${res.status})`, res.status)
   return json as T
 }

@@ -41,6 +41,8 @@ export const config = {
   },
   // fal.ai key for Wan 2.5 and Kling 3 Standard. Without it those two models fail with a clear error.
   falKey: process.env.FAL_KEY ?? '',
+  // The site owner's key for /owner (the kill switch, server/lock.ts). Without it /owner is off.
+  ownerKey: process.env.OWNER_KEY ?? '',
   vertex: {
     keyJson: vertexKey,
     location: process.env.VERTEX_LOCATION ?? 'us-central1',
