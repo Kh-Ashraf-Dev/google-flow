@@ -8,11 +8,16 @@ export type VideoCaps = {
   seconds: { min: number; max: number; step: number; maxFromSource: number }
   autoAspect: boolean
   referenceDuration?: number | 'any'
+  // How many reference images (Ingredients) one video takes, counting characters' images.
+  // Google Flow's numbers; Vertex took 11 on 1.2 and 8 on 1.1 when tested (2026-11-26).
+  maxReferences?: number
   // Takes a start and an end image (Flow's Frames to video): a fixed length (Veo), or any
   // length up to a maximum (Omni).
   endFrameDuration?: number | { max: number }
   // Resolutions that only come in the longest length (Veo: 1080p and 4K are 8 s).
   fullLengthOnly: Resolution[]
+  // Set for models that don't run on Vertex.
+  provider?: 'fal.ai'
 }
 
 const VEO_SECONDS = { min: 4, max: 8, step: 2, maxFromSource: 8 }
@@ -21,21 +26,35 @@ const VIDEO_CAPS: Record<string, VideoCaps> = {
   'omni-flash-1.2': {
     resolutions: ['360p', '720p', '1080p', '4k'],
     seconds: { min: 3, max: 15, step: 1, maxFromSource: 15 },
-    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any',
+    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any', maxReferences: 10,
     // Google's docs: first and last frame videos are 3 to 10 seconds.
     endFrameDuration: { max: 10 },
   },
   'omni-flash': {
     resolutions: ['360p', '720p', '1080p', '4k'],
     seconds: { min: 3, max: 10, step: 1, maxFromSource: 10 },
-    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any',
+    autoAspect: true, fullLengthOnly: [], referenceDuration: 'any', maxReferences: 7,
+    // Not in Google's docs, but tested on Vertex (2026-11-18): the video starts on the first
+    // image and ends on the second, like 1.2.
+    endFrameDuration: { max: 10 },
   },
-  'veo-3.1': { resolutions: ['720p', '1080p', '4k'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p', '4k'], referenceDuration: 8, endFrameDuration: 8 },
+  'veo-3.1': { resolutions: ['720p', '1080p', '4k'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p', '4k'], referenceDuration: 8, maxReferences: 3, endFrameDuration: 8 },
   'veo-3.1-fast': { resolutions: ['720p', '1080p'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p'], endFrameDuration: 8 },
   'veo-3.1-lite': { resolutions: ['720p', '1080p'], seconds: VEO_SECONDS, autoAspect: false, fullLengthOnly: ['1080p'] },
+  // fal.ai. Kling takes 3 to 15 seconds and an end image; Wan makes 5 or 10 seconds.
+  'kling-3-standard': {
+    resolutions: ['720p'], seconds: { min: 3, max: 15, step: 1, maxFromSource: 15 },
+    autoAspect: false, fullLengthOnly: [], endFrameDuration: { max: 15 }, provider: 'fal.ai',
+  },
+  'wan-2.5': {
+    resolutions: ['720p', '1080p'], seconds: { min: 5, max: 10, step: 5, maxFromSource: 10 },
+    autoAspect: false, fullLengthOnly: [], provider: 'fal.ai',
+  },
 }
 
 export const videoCaps = (modelKey: string) => VIDEO_CAPS[modelKey]
+// Veo 3.1 takes at most 3 reference images (Google's limit).
+export const maxReferences = (modelKey: string) => VIDEO_CAPS[modelKey]?.maxReferences ?? 3
 
 // 1 credit = $0.08. Credits per second are Google's price ÷ $0.08, rounded up to a whole
 // credit at 720p and 1080p. The USD rates are used for the daily spend cap.
@@ -51,7 +70,18 @@ const VIDEO_RATES: Record<string, Partial<Record<Resolution, { usd: number; cred
   'veo-3.1-lite': { '720p': { usd: 0.05, credits: 1 }, '1080p': { usd: 0.08, credits: 1 } },
   'veo-3.1-fast': { '720p': { usd: 0.1, credits: 2 }, '1080p': { usd: 0.12, credits: 2 } },
   'veo-3.1': { '720p': { usd: 0.4, credits: 5 }, '1080p': { usd: 0.4, credits: 5 }, '4k': { usd: 0.6, credits: 8 } },
+  'kling-3-standard': { '720p': { usd: 0.084, credits: 2 } },
+  'wan-2.5': { '720p': { usd: 0.1, credits: 2 }, '1080p': { usd: 0.15, credits: 2 } },
 }
+
+// Listed in the model picker but not usable until the client agrees to them. They have no
+// pricing rule, so the server rejects them like any unknown model.
+export const UPCOMING_MODELS = [
+  { model_key: 'kling-3-pro', label: 'Kling 3 Pro', kind: 'video', credits_per_second: 2, provider: 'fal.ai' },
+  { model_key: 'kling-3-pro-audio', label: 'Kling 3 Pro with audio', kind: 'video', credits_per_second: 3, provider: 'fal.ai' },
+  { model_key: 'seedance-2-fast', label: 'Seedance 2.0 Fast', kind: 'video', credits_per_second: 3, provider: 'fal.ai' },
+  { model_key: 'seedance-2', label: 'Seedance 2.0', kind: 'video', credits_per_second: 4, provider: 'fal.ai' },
+] as const
 
 // The 720p row, shown in the model picker and stored in pricing_rules.
 export const videoRate720 = (modelKey: string) => VIDEO_RATES[modelKey]?.['720p']
@@ -144,10 +174,14 @@ export function estimate(p: Required<GenerationParams>): { credits: number; goog
   return { credits: Math.ceil(rate.credits * p.durationSeconds) * p.count, googleUsd: rate.usd * p.durationSeconds * p.count }
 }
 
-// Image upscale: Nano Banana 2 redraws the image at 2K or 4K, like Flow's image upscale.
-// Google bills its output image tokens ($60 per million): about 1,680 tokens at 2K and 2,520 at 4K.
+// Image upscale: a Gemini image model redraws the image at 2K or 4K, like Flow's image upscale.
+// Two models: Nano Banana 2 (fast) and Nano Banana Pro (finer detail, costs more). Google bills
+// their output image tokens: Nano Banana 2 at $60 per million (about 1,680 tokens at 2K and
+// 2,520 at 4K); Pro at $120 per million (1,120 tokens at 2K, 2,000 at 4K).
 export const IMAGE_UPSCALE_KEY = 'image-upscale'
-export const IMAGE_UPSCALE_SIZES = ['2K', '4K'] as const
+export const IMAGE_UPSCALE_SIZES = ['2K', '4K', '2K-pro', '4K-pro'] as const
 export type ImageUpscaleSize = (typeof IMAGE_UPSCALE_SIZES)[number]
-export const IMAGE_UPSCALE_USD: Record<ImageUpscaleSize, number> = { '2K': 0.101, '4K': 0.151 }
+export const IMAGE_UPSCALE_USD: Record<ImageUpscaleSize, number> = { '2K': 0.101, '4K': 0.151, '2K-pro': 0.134, '4K-pro': 0.24 }
 export const imageUpscaleCredits = (size: ImageUpscaleSize) => Math.ceil(IMAGE_UPSCALE_USD[size] / 0.08)
+// The size Google makes, and whether it's the Pro model.
+export const imageUpscaleTarget = (size: ImageUpscaleSize) => ({ size: size.startsWith('4K') ? '4K' as const : '2K' as const, pro: size.endsWith('-pro') })

@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { serve } from '@hono/node-server'
@@ -8,12 +8,12 @@ import { bodyLimit } from 'hono/body-limit'
 import { login, logout, requireAdmin, requireUser, type AppEnv } from './auth.ts'
 import { config } from './config.ts'
 import { audit, db, initDb, tx } from './db.ts'
-import { advanceJob, createJobs, getJob, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
+import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
-import { joinClips } from './media.ts'
+import { frameAt, joinClips } from './media.ts'
 import { hashBcryptPassword, isBcryptHash, isValidNewPassword } from './passwords.ts'
 import { checkPrompt } from './policy.ts'
-import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, normalize, pricingRules, upscaleOptions, type GenerationParams, type Resolution } from './pricing.ts'
+import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, type ImageUpscaleSize, normalize, pricingRules, UPCOMING_MODELS, upscaleOptions, type GenerationParams, type Resolution } from './pricing.ts'
 import { mp4Seconds } from './provider.ts'
 import { VOICES, voicePreset, voiceSample, voiceText } from './voices.ts'
 
@@ -25,11 +25,9 @@ app.onError((err, c) => {
   return c.json({ error: err.message || 'Something went wrong' }, 500)
 })
 
-// Fly's health check; also tells us the database answers.
-app.get('/healthz', async (c) => {
-  await db.get('SELECT 1')
-  return c.text('ok')
-})
+// Fly's health check, every 30s. It must not touch the database: a query that often keeps the
+// Neon compute awake around the clock, so it never scales to zero.
+app.get('/healthz', (c) => c.text('ok'))
 
 app.post('/api/login', async (c) => {
   const { email, password } = await c.req.json<{ email: string; password: string }>()
@@ -101,8 +99,12 @@ api.get('/me', async (c) => {
     balance: await ledger.balance(w),
     spentToday: await ledger.spentSince(w, ledger.startOfToday()),
     allowance: await ledger.dailyAllowance(user.id),
+    // How much of the platform's daily Google budget is used, in percent (no dollar amounts),
+    // so the Studio can warn before generating stops for the day.
+    platformBudgetPct: Math.min(100, Math.round((await googleSpendToday()) / config.dailySpendCapUsd * 100)),
     mock: config.mock,
     pricing: pricingRules(),
+    upcoming: UPCOMING_MODELS,
     imageUpscale: IMAGE_UPSCALE_SIZES.map((size) => ({ size, credits: imageUpscaleCredits(size) })),
   })
 })
@@ -114,9 +116,9 @@ api.post('/estimate', async (c) => {
 
 api.post('/prompt/check', async (c) => {
   const user = c.get('user')
-  const { prompt, editImage } = await c.req.json<{ prompt: string; editImage?: boolean }>()
+  const { prompt } = await c.req.json<{ prompt: string }>()
   if (!prompt?.trim()) return c.json({ error: 'Write a prompt first' }, 400)
-  const check = await checkPrompt(user.id, prompt.trim(), editImage === true)
+  const check = await checkPrompt(user.id, prompt.trim())
   if (!check.allowed) await recordBlocked(user.id, prompt.trim(), check)
   return c.json(check)
 })
@@ -132,6 +134,11 @@ api.post('/jobs', async (c) => {
 api.post('/jobs/:id/frame', async (c) => {
   const { seconds } = await c.req.json<{ seconds: number }>()
   return c.json(await jobView(await saveFrame(c.get('user').id, Number(c.req.param('id')), Number(seconds))), 201)
+})
+
+api.post('/jobs/:id/trim', async (c) => {
+  const { start, end } = await c.req.json<{ start: number; end: number }>()
+  return c.json(await jobView(await trimVideo(c.get('user').id, Number(c.req.param('id')), Number(start), Number(end))), 201)
 })
 
 api.post('/jobs/from-images', async (c) => {
@@ -150,7 +157,7 @@ api.post('/images/upload', bodyLimit({
 })
 
 api.post('/assets/:id/upscale', async (c) => {
-  const { size } = await c.req.json<{ size: '2K' | '4K' }>()
+  const { size } = await c.req.json<{ size: ImageUpscaleSize }>()
   return c.json(await jobView(await upscaleImage(c.get('user').id, Number(c.req.param('id')), size)), 201)
 })
 
@@ -185,8 +192,23 @@ api.get('/jobs', async (c) => {
       AND EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL AND a.favorite) ORDER BY j.id DESC`, user.id, project.id)
     return c.json((await jobViews(rows)).map((job) => ({ ...job, assets: job.assets.filter((asset) => asset.favorite) })))
   }
-  const rows = await db.all<JobRow>("SELECT j.* FROM jobs j WHERE j.user_id = ? AND j.project_id = ? AND j.status != 'blocked' AND j.dismissed_at IS NULL AND (j.status != 'succeeded' OR EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL)) ORDER BY j.id DESC LIMIT 60", user.id, project.id)
+  // failedSince: failed cards show only if they failed after this time (the page was opened), so
+  // a refresh clears them, like Google Flow. The rows stay for the ledger and admin.
+  const failedSince = Number(c.req.query('failedSince'))
+  const rows = await db.all<JobRow>(`SELECT j.* FROM jobs j WHERE j.user_id = ? AND j.project_id = ? AND j.status != 'blocked' AND j.dismissed_at IS NULL
+    AND (j.status != 'succeeded' OR EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.deleted_at IS NULL))
+    AND (j.status != 'failed' OR j.completed_at >= ?) ORDER BY j.id DESC LIMIT 60`,
+  user.id, project.id, Number.isSafeInteger(failedSince) && failedSince > 0 ? failedSince : 0)
   return c.json(await jobViews(rows))
+})
+
+// "Clear failed": removes every failed card of a project from the gallery at once.
+api.post('/jobs/dismiss-failed', async (c) => {
+  const user = c.get('user')
+  const project = await ownProject(user.id, c.req.query('project'))
+  const cleared = await db.run("UPDATE jobs SET dismissed_at = ? WHERE user_id = ? AND project_id = ? AND status = 'failed' AND dismissed_at IS NULL",
+    Date.now(), user.id, project.id)
+  return c.json({ cleared })
 })
 
 // The media a job's prompt used, for Reuse prompt. Items moved to the Bin are left out and counted.
@@ -517,17 +539,21 @@ const projectName = (value: unknown) => {
   return name
 }
 
-type ProjectListRow = { id: number; name: string; created_at: number; updated_at: number; last_job: number | null; items: number; cover: string | null }
+type ProjectListRow = { id: number; name: string; created_at: number; updated_at: number; deleted_at: number | null; last_job: number | null; items: number; cover: string | null }
+
+// A deleted project can be restored for this long, then its media is removed for good.
+const PROJECT_KEEP_MS = 30 * 24 * 60 * 60 * 1000
 
 const projectView = (row: ProjectListRow) => {
   const [file, mime] = row.cover?.split('|') ?? []
   return {
     id: row.id, name: row.name, createdAt: row.created_at, updatedAt: Math.max(row.updated_at, row.last_job ?? 0), items: row.items,
     cover: file ? { url: `/media/${file}`, mime } : null,
+    ...(row.deleted_at ? { deletedAt: row.deleted_at, purgeAt: row.deleted_at + PROJECT_KEEP_MS } : {}),
   }
 }
 
-const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at,
+const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at, p.deleted_at,
   (SELECT MAX(j.created_at) FROM jobs j WHERE j.project_id = p.id) AS last_job,
   (SELECT COUNT(*) FROM assets a JOIN jobs j ON j.id = a.job_id WHERE j.project_id = p.id AND a.deleted_at IS NULL) AS items,
   (SELECT a.file || '|' || a.mime FROM assets a JOIN jobs j ON j.id = a.job_id WHERE j.project_id = p.id AND a.deleted_at IS NULL ORDER BY a.id DESC LIMIT 1) AS cover
@@ -536,8 +562,14 @@ const PROJECT_SELECT = `SELECT p.id, p.name, p.created_at, p.updated_at,
 const oneProject = async (id: number) => projectView((await db.get<ProjectListRow>(`${PROJECT_SELECT} WHERE p.id = ?`, id))!)
 
 api.get('/projects', async (c) => {
-  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ?`, c.get('user').id)
+  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NULL`, c.get('user').id)
   return c.json(rows.map(projectView).sort((a, b) => b.updatedAt - a.updatedAt))
+})
+
+// Recently deleted projects, newest first, while they can still be restored.
+api.get('/projects/deleted', async (c) => {
+  const rows = await db.all<ProjectListRow>(`${PROJECT_SELECT} WHERE p.user_id = ? AND p.deleted_at IS NOT NULL AND p.purged_at IS NULL ORDER BY p.deleted_at DESC`, c.get('user').id)
+  return c.json(rows.map(projectView))
 })
 
 api.get('/projects/:id', async (c) => c.json(await oneProject((await ownProject(c.get('user').id, c.req.param('id'))).id)))
@@ -558,9 +590,60 @@ api.patch('/projects/:id', async (c) => {
   return c.json(await oneProject(project.id))
 })
 
+// Deleting moves a project to "Recently deleted"; nothing is removed until 30 days later.
+api.delete('/projects/:id', async (c) => {
+  const user = c.get('user')
+  const project = await ownProject(user.id, c.req.param('id'))
+  await db.run('UPDATE projects SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', Date.now(), project.id)
+  await audit(user.id, 'project.deleted', { projectId: project.id, name: project.name })
+  return c.json({ ok: true })
+})
+
+api.post('/projects/:id/restore', async (c) => {
+  const user = c.get('user')
+  const id = Number(c.req.param('id'))
+  const updated = Number.isSafeInteger(id) && id > 0 && id <= 2147483647 && await db.run(
+    'UPDATE projects SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL AND purged_at IS NULL',
+    Date.now(), id, user.id)
+  if (!updated) return c.json({ error: 'Project not found, or already removed for good' }, 404)
+  await audit(user.id, 'project.restored', { projectId: id })
+  return c.json(await oneProject(id))
+})
+
+// Removes the media, scenes and collections of projects deleted over 30 days ago. Images a
+// character still uses are kept, so the character keeps working. Jobs stay for the ledger.
+async function purgeDeletedProjects() {
+  const due = await db.all<{ id: number; user_id: number }>(
+    'SELECT id, user_id FROM projects WHERE deleted_at IS NOT NULL AND purged_at IS NULL AND deleted_at < ?', Date.now() - PROJECT_KEEP_MS)
+  for (const project of due) {
+    const files = await tx(async () => {
+      const assets = await db.all<{ id: number; file: string }>(`SELECT a.id, a.file FROM assets a JOIN jobs j ON j.id = a.job_id
+        WHERE j.project_id = ? AND NOT EXISTS (SELECT 1 FROM characters ch WHERE ch.deleted_at IS NULL AND a.id = ANY(ch.asset_ids))`, project.id)
+      if (assets.length) await db.run('DELETE FROM assets WHERE id = ANY(?)', assets.map((a) => a.id))
+      await db.run('DELETE FROM scenes WHERE project_id = ?', project.id)
+      await db.run('DELETE FROM media_collections WHERE project_id = ?', project.id)
+      await db.run('UPDATE projects SET purged_at = ? WHERE id = ?', Date.now(), project.id)
+      return assets.map((a) => a.file)
+    })
+    // Files go after the rows are gone, so nothing points at a missing file.
+    for (const file of files) {
+      rmSync(join(config.dataDir, 'media', file), { force: true })
+      rmSync(join(config.dataDir, 'media', 'posters', `${file}.jpg`), { force: true })
+    }
+    await audit(null, 'project.purged', { projectId: project.id, userId: project.user_id, files: files.length })
+    console.log(`[projects] removed project ${project.id} for good (${files.length} files)`)
+  }
+}
+
+function schedulePurge() {
+  const run = () => purgeDeletedProjects().catch((err) => console.error('[projects] purge failed', (err as Error).message))
+  void run()
+  setInterval(run, 6 * 60 * 60 * 1000).unref()
+}
+
 // ---------- voices ----------
 // Preset voices for characters, with a short spoken sample of each (made once, then kept).
-api.get('/voices', (c) => c.json(VOICES.map(({ id, label, labelAr, gender }) => ({ id, label, labelAr, gender }))))
+api.get('/voices', (c) => c.json(VOICES.map(({ id, label, labelAr, gender, group, style }) => ({ id, label, labelAr, gender, group, style }))))
 
 api.get('/voices/:id/sample', async (c) => {
   if (!voicePreset(c.req.param('id'))) return c.json({ error: 'Voice not found' }, 404)
@@ -858,7 +941,7 @@ admin.get('/report', async (c) => {
       COALESCE((SELECT -SUM(e.amount) FROM ledger_entries e JOIN wallets w ON w.id = e.wallet_id
         WHERE w.owner_type = 'user' AND w.owner_id = u.id AND e.type IN ('reserve','commit','refund') AND e.created_at >= $1), 0) AS credits,
       COALESCE((SELECT SUM(j.google_cost_usd) FROM jobs j WHERE j.user_id = u.id AND j.status = 'succeeded' AND j.created_at >= $1), 0) AS "googleUsd",
-      (SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.id AND j.kind = 'video' AND j.status = 'succeeded' AND j.created_at >= $1) AS videos,
+      (SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.id AND j.kind = 'video' AND j.model_key <> 'upload' AND j.status = 'succeeded' AND j.created_at >= $1) AS videos,
       (SELECT COUNT(*) FROM assets a JOIN jobs j ON j.id = a.job_id WHERE j.user_id = u.id AND j.kind = 'image' AND j.model_key <> 'upload' AND j.created_at >= $1) AS images,
       (SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.id AND j.status = 'failed' AND j.created_at >= $1) AS failed,
       (SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.id AND j.status = 'blocked' AND j.created_at >= $1) AS blocked,
@@ -933,6 +1016,38 @@ app.get('/media/:file', requireUser, async (c) => {
   return c.body(fileStream(path, 0, size - 1), 200, { ...headers, 'content-length': String(size) })
 })
 
+// A still of a video (at half a second, past any fade-in), so the gallery shows clips at once
+// and only loads a video when it's played. Made once, kept next to the media, cached for good.
+const posterJobs = new Map<string, Promise<void>>()
+app.get('/media/:file/poster', requireUser, async (c) => {
+  const user = c.get('user')
+  const file = c.req.param('file').replace(/[^\w.-]/g, '')
+  const bin = c.req.query('bin') === '1'
+  const asset = await db.get<{ user_id: number; mime: string }>('SELECT user_id, mime FROM assets WHERE file = ? AND (deleted_at IS NOT NULL) = ?', file, bin)
+  if (!asset || (asset.user_id !== user.id && (bin || user.role !== 'admin')) || !asset.mime.startsWith('video')) return c.text('Not found', 404)
+  const dir = join(config.dataDir, 'media', 'posters')
+  const poster = join(dir, `${file}.jpg`)
+  if (!existsSync(poster)) {
+    let making = posterJobs.get(file)
+    if (!making) {
+      making = frameAt(file, 0.5).then((jpg) => {
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(poster, jpg)
+      }).finally(() => posterJobs.delete(file))
+      posterJobs.set(file, making)
+    }
+    try { await making } catch (err) {
+      console.error('[poster]', file, (err as Error).message)
+      return c.text('No poster', 404)
+    }
+  }
+  return c.body(new Uint8Array(readFileSync(poster)), 200, {
+    'content-type': 'image/jpeg',
+    'cache-control': bin ? 'private, no-store' : 'private, max-age=31536000, immutable',
+    'x-content-type-options': 'nosniff',
+  })
+})
+
 function fileStream(path: string, start: number, end: number) {
   return Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream
 }
@@ -947,6 +1062,7 @@ await initDb()
 await loadPricing()
 const recovered = await recoverInterruptedJobs()
 if (recovered) console.log(`Refunded ${recovered} job(s) interrupted by the last restart`)
+schedulePurge()
 
 serve({ fetch: app.fetch, port: config.port }, () => {
   console.log(`Studio API on http://localhost:${config.port} · Postgres (Neon) · ${config.mock ? 'MOCK provider (no Google calls)' : 'Vertex AI'}`)

@@ -228,6 +228,10 @@ const PRICING: [string, string, 'video' | 'image', number | null, number | null,
   ['omni-flash-1.2', 'Gemini Omni 1.2 Flash', 'video', 1, 2, null, 0.07],
   ['omni-flash', 'Gemini Omni 1.1 Flash Preview', 'video', 2, 2, null, 0.10136],
   ['veo-3.1', 'Veo 3.1 Quality', 'video', 5, 5, null, 0.4],
+  // fal.ai (model pages, 2026-11-24): Kling 3 Standard without audio $0.084/s; Wan 2.5 $0.10/s
+  // at 720p and $0.15/s at 1080p.
+  ['kling-3-standard', 'Kling 3 Standard', 'video', 2, 2, null, 0.084],
+  ['wan-2.5', 'Wan 2.5', 'video', 2, 2, null, 0.1],
   ['nano-banana-2-lite', 'Nano Banana 2 Lite', 'image', null, null, 1, 0.0336],
   ['nano-banana-2.1', 'Nano Banana 2.1', 'image', null, null, 1, 0.0336],
   ['nano-banana', 'Nano Banana', 'image', null, null, 1, 0.039],
@@ -277,6 +281,9 @@ export async function initDb() {
       name TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS projects_user ON projects (user_id, id);
+    -- A deleted project waits 30 days, then its media is removed for good (purged_at). The row
+    -- stays so its jobs still point at it for the ledger and admin.
+    ALTER TABLE projects ADD COLUMN IF NOT EXISTS deleted_at BIGINT, ADD COLUMN IF NOT EXISTS purged_at BIGINT;
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS project_id INTEGER, ADD COLUMN IF NOT EXISTS inputs TEXT;
     -- A failed card the user removed from the gallery. The row stays for the ledger and admin.
     ALTER TABLE jobs ADD COLUMN IF NOT EXISTS dismissed_at BIGINT;

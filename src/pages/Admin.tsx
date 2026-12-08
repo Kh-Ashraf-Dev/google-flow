@@ -111,7 +111,11 @@ export function Admin({ refreshMe }: AppProps) {
           <span className="faint small">Google cost today</span>
           <span className="v num">${ov.googleUsdToday.toFixed(2)}</span>
           <div className="meter"><i style={{ width: `${capPct}%`, background: capPct > 80 ? 'var(--danger)' : undefined }} /></div>
-          <span className="faint small">daily cap ${ov.dailySpendCapUsd}</span>
+          <span className={capPct >= 80 ? 'small bad' : 'faint small'}>
+            {capPct >= 100 ? `Daily cap of $${ov.dailySpendCapUsd} reached: generating is stopped until tomorrow`
+              : capPct >= 80 ? `${Math.round(capPct)}% of the $${ov.dailySpendCapUsd} daily cap used: everyone sees a warning`
+              : `daily cap $${ov.dailySpendCapUsd}`}
+          </span>
         </div>
         <div className="stat"><span className="faint small">Blocked by policy today</span><span className={`v num ${blocked ? 'bad' : ''}`}>{blocked}</span><span className="faint small">no credits used</span></div>
       </div>

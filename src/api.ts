@@ -14,18 +14,30 @@ export type PricingRule = {
     seconds: { min: number; max: number; step: number; maxFromSource: number }
     autoAspect: boolean
     referenceDuration?: number | 'any'
+    maxReferences?: number
     // Takes a start and an end image; the clip is this many seconds.
     endFrameDuration?: number | { max: number }
     fullLengthOnly: ('360p' | '720p' | '1080p' | '4k')[]
+    provider?: 'fal.ai'
   }
 }
+
+// Shown in the model picker, greyed out until the client agrees to them.
+export type UpcomingModel = { model_key: string; label: string; kind: 'video' | 'image'; credits_per_second: number; provider: string }
 
 export type Allowance = { limit: number | null; extra: number; spent: number; remaining: number | null }
 
 export type Me = {
   user: User; balance: number; spentToday: number; allowance: Allowance; mock: boolean; pricing: PricingRule[]
-  imageUpscale: { size: '2K' | '4K'; credits: number }[]
+  upcoming: UpcomingModel[]
+  imageUpscale: { size: ImageUpscaleSize; credits: number }[]
+  // Percent of the platform's daily Google budget used; generating stops at 100 until tomorrow.
+  platformBudgetPct?: number
 }
+
+// Image upscale: 2K or 4K, by the fast model or the Pro one (finer detail).
+export type ImageUpscaleSize = '2K' | '4K' | '2K-pro' | '4K-pro'
+export const upscaleLabel = (size: string) => size.startsWith('x') ? size.replace('x', '×') : size.replace('-pro', ' Pro')
 
 export type Params = {
   modelKey: string
@@ -34,7 +46,9 @@ export type Params = {
   resolution?: '360p' | '720p' | '1080p' | '4k'
   count?: number
   // Set on image upscale jobs.
-  upscale?: '2K' | '4K' | 'x2' | 'x4'
+  upscale?: ImageUpscaleSize | 'x2' | 'x4'
+  // Set on an extended clip joined onto the clip it continues: how long the new piece is.
+  extendedSeconds?: number
 }
 
 export type Check = {
@@ -80,11 +94,12 @@ export type Job = {
 
 export type Collection = { id: number; name: string }
 
-export type Project = { id: number; name: string; createdAt: number; updatedAt: number; items: number; cover: { url: string; mime: string } | null }
+export type Project = { id: number; name: string; createdAt: number; updatedAt: number; items: number; cover: { url: string; mime: string } | null; deletedAt?: number; purgeAt?: number }
 
 export type Character = { id: number; name: string; look: string; voice: string; voiceId: string | null; images: { assetId: number; url: string }[] }
 // A preset voice for characters; its sample plays from /api/voices/:id/sample.
-export type VoiceOption = { id: string; label: string; labelAr: string; gender: 'male' | 'female' }
+// group 'flow': Flow's 30 Google voices by their Google names (e.g. Enceladus), with Google's description as style.
+export type VoiceOption = { id: string; label: string; labelAr: string; gender: 'male' | 'female'; group: 'preset' | 'flow'; style?: string }
 
 // What a job's prompt was made with (GET /jobs/:id/inputs).
 export type PickedImage = { jobId: number; assetId: number; url: string }
@@ -104,7 +119,18 @@ export type Scene = { id: number; name: string; createdAt: number; updatedAt: nu
 export type Source = { job: Job; assetId?: number; mode: 'extend' | 'animate' | 'edit' }
 
 export const clipSeconds = (j: Job) => j.seconds ?? j.params.durationSeconds ?? 4
-export const isPlayable = (j: Job) => j.status === 'succeeded' && !!j.assets[0]
+// A JPEG still of a video's first moment, made once on the server and kept by the browser.
+export const posterUrl = (videoUrl: string) => videoUrl.replace(/^(\/media\/[^?#]+)/, '$1/poster')
+export const isPlayable =(j: Job) => j.status === 'succeeded' && !!j.assets[0]
+
+// The file name a download saves as: the name the user gave it, or the browser's default.
+const EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4' }
+export function downloadName(asset: { name: string | null; mime: string }) {
+  const name = asset.name?.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').trim()
+  if (!name) return ''
+  const ext = EXTENSIONS[asset.mime] ?? asset.mime.split('/')[1]?.split(';')[0]
+  return ext ? `${name}.${ext}` : name
+}
 
 export function clock(s: number) {
   const t = Math.max(0, Math.floor(s))
