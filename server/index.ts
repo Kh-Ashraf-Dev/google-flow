@@ -789,7 +789,9 @@ admin.get('/overview', async (c) => {
     requests: await db.all(`SELECT t.*, u.name, d.name AS department FROM topup_requests t JOIN users u ON u.id = t.user_id
       LEFT JOIN departments d ON d.id = u.department_id WHERE t.status = 'pending' ORDER BY t.id`),
     jobs: recent.map((j, i) => ({ ...recentViews[i], userName: j.user_name })),
-    audit: await db.all(`SELECT a.id, a.action, a.details, a.created_at AS "createdAt", u.name FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.id DESC LIMIT 20`),
+    // The owner company's own actions stay out of the client's log; the company sees them.
+    audit: await db.all(`SELECT a.id, a.action, a.details, a.created_at AS "createdAt", u.name FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id
+      WHERE (u.role IS NULL OR u.role <> 'owner') AND a.action <> 'owner.account_created' ORDER BY a.id DESC LIMIT 50`),
   })
 })
 
@@ -984,7 +986,7 @@ async function usageReport(daysParam: unknown, departmentId?: number) {
       (SELECT COUNT(*) FROM topup_requests t WHERE t.user_id = u.id AND t.created_at >= $1) AS requests,
       (SELECT MAX(j.created_at) FROM jobs j WHERE j.user_id = u.id) AS "lastActive"
     FROM users u LEFT JOIN departments d ON d.id = u.department_id
-    WHERE u.role <> 'owner' AND ($2::int IS NULL OR u.department_id = $2)
+    WHERE u.role <> 'owner' AND ($2::int IS NULL OR (u.department_id = $2 AND u.role IN ('employee','leader')))
     ORDER BY credits DESC, u.name`, since, departmentId ?? null)
   const total = rows.reduce((s, r) => s + r.credits, 0)
   const teams: Record<string, number> = {}
@@ -1174,8 +1176,18 @@ function fileStream(path: string, start: number, end: number) {
 
 const dist = resolve(import.meta.dirname, '..', 'dist')
 if (existsSync(dist)) {
+  // The page itself must be checked on every visit, or a browser keeps running the old app after
+  // a deploy. Files under /assets have a hash in their name, so they can be kept for good.
+  const indexHtml = () => readFileSync(join(dist, 'index.html'), 'utf8')
+  const noCache = { 'cache-control': 'no-cache' }
+  app.get('/', (c) => c.html(indexHtml(), 200, noCache))
+  app.get('/index.html', (c) => c.html(indexHtml(), 200, noCache))
+  app.use('/assets/*', async (c, next) => {
+    await next()
+    if (c.res.status === 200) c.header('cache-control', 'public, max-age=31536000, immutable')
+  })
   app.use('/*', serveStatic({ root: './dist' }))
-  app.get('*', (c) => c.html(readFileSync(join(dist, 'index.html'), 'utf8')))
+  app.get('*', (c) => c.html(indexHtml(), 200, noCache))
 }
 
 await initDb()

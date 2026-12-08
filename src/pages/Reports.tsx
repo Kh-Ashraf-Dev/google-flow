@@ -30,6 +30,7 @@ const ACTION: Record<string, string> = {
   'admin.created': 'created an admin account',
   'owner.account_created': 'created a company account',
   'character.created': 'created a character',
+  'project.created': 'created a project',
 }
 
 export function DaysPicker({ days, onChange }: { days: number; onChange: (d: number) => void }) {
