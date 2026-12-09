@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ffmpegPath from 'ffmpeg-static'
-import { config } from './config.ts'
+import { localMedia } from './storage.ts'
 
 const ffmpeg = ffmpegPath as unknown as string
 
@@ -18,8 +18,6 @@ function run(args: string[]): Promise<string> {
   })
 }
 
-const mediaFile = (file: string) => join(config.dataDir, 'media', file)
-
 function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'studio-'))
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
@@ -29,7 +27,7 @@ function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 export function modelImage(file: string): Promise<Buffer> {
   return withTempDir(async (dir) => {
     const out = join(dir, 'model.jpg')
-    await run(['-y', '-i', mediaFile(file), '-vf', "scale='min(3072,iw)':'min(3072,ih)':force_original_aspect_ratio=decrease", '-q:v', '2', out])
+    await run(['-y', '-i', await localMedia(file, dir), '-vf', "scale='min(3072,iw)':'min(3072,ih)':force_original_aspect_ratio=decrease", '-q:v', '2', out])
     return readFileSync(out)
   })
 }
@@ -38,7 +36,7 @@ export function modelImage(file: string): Promise<Buffer> {
 export function lastFrame(file: string): Promise<Buffer> {
   return withTempDir(async (dir) => {
     const out = join(dir, 'last.jpg')
-    await run(['-y', '-sseof', '-0.3', '-i', mediaFile(file), '-update', '1', '-q:v', '2', out])
+    await run(['-y', '-sseof', '-0.3', '-i', await localMedia(file, dir), '-update', '1', '-q:v', '2', out])
     return readFileSync(out)
   })
 }
@@ -48,7 +46,7 @@ export function frameAt(file: string, seconds: number): Promise<Buffer> {
   return withTempDir(async (dir) => {
     const out = join(dir, 'frame.jpg')
     // -ss after -i decodes up to the exact frame instead of jumping to the nearest keyframe.
-    await run(['-y', '-i', mediaFile(file), '-ss', seconds.toFixed(3), '-frames:v', '1', '-q:v', '2', out])
+    await run(['-y', '-i', await localMedia(file, dir), '-ss', seconds.toFixed(3), '-frames:v', '1', '-q:v', '2', out])
     // The file's length can include audio past the last picture; near the end, take the last frame.
     return existsSync(out) ? readFileSync(out) : lastFrame(file)
   })
@@ -59,7 +57,7 @@ export function frameAt(file: string, seconds: number): Promise<Buffer> {
 export function trimClip(file: string, start: number, end: number): Promise<Buffer> {
   return withTempDir(async (dir) => {
     const out = join(dir, 'trim.mp4')
-    await run(['-y', '-ss', start.toFixed(3), '-to', end.toFixed(3), '-i', mediaFile(file),
+    await run(['-y', '-ss', start.toFixed(3), '-to', end.toFixed(3), '-i', await localMedia(file, dir),
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
       '-movflags', '+faststart', out])
     return readFileSync(out)
@@ -76,7 +74,12 @@ export type ClipPart = { file: string; start: number; end: number | null }
 
 export function joinClips(clips: ClipPart[], aspectRatio: string): Promise<Buffer> {
   const [w, h] = aspectRatio === '9:16' ? [720, 1280] : [1280, 720]
-  return withTempDir((dir) => joinPaths(dir, clips.map((clip) => ({ ...clip, path: mediaFile(clip.file) })), w, h))
+  return withTempDir(async (dir) => {
+    // A clip can be on the timeline more than once; fetch each file once.
+    const files = [...new Set(clips.map((clip) => clip.file))]
+    const paths = new Map(await Promise.all(files.map(async (file) => [file, await localMedia(file, dir)] as const)))
+    return joinPaths(dir, clips.map((clip) => ({ ...clip, path: paths.get(clip.file)! })), w, h)
+  })
 }
 
 const FRAME_HEIGHT: Record<string, number> = { '360p': 360, '720p': 720, '1080p': 1080, '4k': 2160 }
@@ -89,7 +92,7 @@ export function appendClip(file: string, next: Buffer, aspectRatio: string, reso
   return withTempDir(async (dir) => {
     const piece = join(dir, 'next.mp4')
     writeFileSync(piece, next)
-    return joinPaths(dir, [{ path: mediaFile(file), start: 0, end: null }, { path: piece, start: 0, end: null }], w, h)
+    return joinPaths(dir, [{ path: await localMedia(file, dir), start: 0, end: null }, { path: piece, start: 0, end: null }], w, h)
   })
 }
 

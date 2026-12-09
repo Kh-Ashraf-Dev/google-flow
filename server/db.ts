@@ -1,12 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
 import pg from 'pg'
 import { config } from './config.ts'
 import { hashPassword } from './passwords.ts'
 
-// Postgres on Neon. Media files still live on disk (config.dataDir/media).
-mkdirSync(join(config.dataDir, 'media'), { recursive: true })
+// Postgres on Neon. Media files are in the bucket or on disk (server/storage.ts).
 
 if (!config.databaseUrl) throw new Error('DATABASE_URL is not set. Put the Neon connection string in .env.local.')
 
@@ -293,6 +290,8 @@ export async function initDb() {
     ALTER TABLE assets ADD COLUMN IF NOT EXISTS favorite BOOLEAN NOT NULL DEFAULT FALSE;
     -- A name the user gives an image or video, to mention it in a prompt with @.
     ALTER TABLE assets ADD COLUMN IF NOT EXISTS name TEXT;
+    -- An MP4's real length, read once when it's saved, so listing clips never fetches the file.
+    ALTER TABLE assets ADD COLUMN IF NOT EXISTS seconds DOUBLE PRECISION;
     -- A preset voice for a character (server/voices.ts); the voice text is extra notes on top of it.
     ALTER TABLE characters ADD COLUMN IF NOT EXISTS voice_id TEXT;
     -- A reusable person: how they look (reference images + text) and how they sound.
