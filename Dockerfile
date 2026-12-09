@@ -1,5 +1,5 @@
 # One container: the Hono API also serves the built frontend from dist/.
-# The SQLite database and generated media live on a Fly volume mounted at /data.
+# Postgres is on Neon; generated media is in a Tigris bucket (older media may still be on /data).
 FROM node:24-slim
 
 WORKDIR /app
