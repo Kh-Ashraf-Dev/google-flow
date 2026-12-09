@@ -7,13 +7,9 @@ primary_region = 'fra'
   API_PORT = '8080'
   DATA_DIR = '/data'
 
-# The database is Neon Postgres (DATABASE_URL secret). Generated media goes to a Tigris bucket
-# when BUCKET_NAME and the AWS_* secrets are set (`fly storage create`); server/storage.ts.
-# The volume only still holds the media from before that, read as a fallback until
-# scripts/media-to-bucket.ts has copied it. After that it can be detached and the app scaled out.
-[mounts]
-  source = 'studio_data'
-  destination = '/data'
+# No volume: the database is Neon Postgres (DATABASE_URL secret) and generated media and voice
+# samples are in the Tigris bucket (BUCKET_NAME and AWS_* secrets; server/storage.ts). DATA_DIR
+# is only scratch space now, so the app can run on more than one machine.
 
 [http_service]
   internal_port = 8080
