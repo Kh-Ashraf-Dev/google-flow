@@ -1,5 +1,3 @@
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { config } from './config.ts'
 import { audit, dailySpendCapUsd, db, tx } from './db.ts'
 import * as ledger from './ledger.ts'
@@ -8,6 +6,7 @@ import { voiceText } from './voices.ts'
 import { keywordHit, type CheckResult } from './policy.ts'
 import { estimate, IMAGE_UPSCALE_KEY, IMAGE_UPSCALE_SIZES, IMAGE_UPSCALE_USD, imageUpscaleCredits, imageUpscaleTarget, maxReferences, normalize, rule, upscaleOptions, videoCaps, type GenerationParams, type ImageUpscaleSize, type Resolution } from './pricing.ts'
 import * as provider from './provider.ts'
+import { putMedia, readMedia } from './storage.ts'
 import { upscaleGeminiImage, upscaleOmni } from './vertex.ts'
 
 export type JobStatus = 'blocked' | 'reserved' | 'running' | 'succeeded' | 'failed'
@@ -158,7 +157,7 @@ async function loadEditVideo(userId: number, jobId: number): Promise<{ source: S
     const seconds = (JSON.parse(job.params) as GenerationParams).durationSeconds ?? 4
     return { source: { jobId, mode: 'edit', frame: { mime: asset.mime, bytes: Buffer.alloc(0) } }, seconds }
   }
-  const bytes = readFileSync(join(config.dataDir, 'media', asset.file))
+  const bytes = await readMedia(asset.file)
   if (bytes.length > 20_000_000) throw new JobError('This video is over the 20 MB limit for editing')
   const seconds = provider.mp4Seconds(bytes) ?? 0
   if (seconds < 2.95 || seconds > 15.05) throw new JobError('Only videos between 3 and 15 seconds can be edited')
@@ -203,7 +202,7 @@ function withImageNames(prompt: string, names: (string | undefined)[]) {
 
 // Uploads can be up to 20 MB; anything over 5 MB goes to the model as a smaller JPEG.
 async function imageForModel(asset: { file: string; mime: string }): Promise<provider.StartFrame> {
-  const bytes = readFileSync(join(config.dataDir, 'media', asset.file))
+  const bytes = await readMedia(asset.file)
   if (bytes.length <= 5 * 1024 * 1024 || config.mock) return { mime: asset.mime, bytes }
   return { mime: 'image/jpeg', bytes: await modelImage(asset.file) }
 }
@@ -453,10 +452,10 @@ export async function saveFrame(userId: number, videoJobId: number, seconds: num
   if (!Number.isSafeInteger(videoJobId) || !Number.isFinite(seconds) || seconds < 0) throw new JobError('Choose a point in the video')
   const job = await getJob(videoJobId)
   if (!job || job.user_id !== userId || job.kind !== 'video' || job.status !== 'succeeded') throw new JobError('The video was not found')
-  const asset = await db.get<{ file: string; mime: string }>('SELECT file, mime FROM assets WHERE job_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1', videoJobId)
+  const asset = await db.get<{ file: string; mime: string; seconds: number | null }>('SELECT file, mime, seconds FROM assets WHERE job_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1', videoJobId)
   if (!asset) throw new JobError('That video has no media')
   if (asset.mime !== 'video/mp4') throw new JobError('Mock clips are pictures, so there is no frame to save. This works with real videos.')
-  const length = provider.mp4Seconds(readFileSync(join(config.dataDir, 'media', asset.file))) ?? seconds
+  const length = asset.seconds ?? provider.mp4Seconds(await readMedia(asset.file)) ?? seconds
   // ffmpeg returns nothing past the last frame, so stay just inside the clip.
   const at = Math.min(seconds, Math.max(length - 0.05, 0))
   let bytes: Buffer
@@ -487,10 +486,10 @@ export async function trimVideo(userId: number, videoJobId: number, start: numbe
   }
   const job = await getJob(videoJobId)
   if (!job || job.user_id !== userId || job.kind !== 'video' || job.status !== 'succeeded') throw new JobError('The video was not found')
-  const asset = await db.get<{ file: string; mime: string }>('SELECT file, mime FROM assets WHERE job_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1', videoJobId)
+  const asset = await db.get<{ file: string; mime: string; seconds: number | null }>('SELECT file, mime, seconds FROM assets WHERE job_id = ? AND deleted_at IS NULL ORDER BY id LIMIT 1', videoJobId)
   if (!asset) throw new JobError('That video has no media')
   if (asset.mime !== 'video/mp4') throw new JobError('Mock clips are pictures, so there is nothing to trim. This works with real videos.')
-  const length = provider.mp4Seconds(readFileSync(join(config.dataDir, 'media', asset.file))) ?? end
+  const length = asset.seconds ?? provider.mp4Seconds(await readMedia(asset.file)) ?? end
   const from = Math.min(start, Math.max(length - 0.5, 0))
   const to = Math.min(end, length)
   if (to - from < 0.5) throw new JobError('Keep at least half a second of the clip')
@@ -524,7 +523,7 @@ export async function upscaleVideo(userId: number, sourceId: number, resolution:
   }
   const asset = await db.get<{ file: string }>("SELECT file FROM assets WHERE job_id = ? AND deleted_at IS NULL AND mime = 'video/mp4' ORDER BY id LIMIT 1", sourceId)
   if (!asset) throw new JobError('Only finished MP4 videos can be upscaled')
-  const bytes = readFileSync(join(config.dataDir, 'media', asset.file))
+  const bytes = await readMedia(asset.file)
   if (bytes.length > 20_000_000) throw new JobError('The source video exceeds the 20 MB inline limit')
   const original = JSON.parse(source.params) as Required<GenerationParams>
   const durationSeconds = provider.mp4Seconds(bytes) ?? 0
@@ -572,7 +571,7 @@ export async function upscaleImage(userId: number, assetId: number, size: ImageU
   void (async () => {
     try {
       const file = config.mock
-        ? { mime: asset.mime, bytes: readFileSync(join(config.dataDir, 'media', asset.file)) }
+        ? { mime: asset.mime, bytes: await readMedia(asset.file) }
         : await upscaleGeminiImage(model, await imageForModel(asset), target.size)
       await succeed(jobId, [{ ...file, mock: config.mock }])
     } catch (err) {
@@ -594,9 +593,10 @@ async function finishUpscale(jobId: number, bytes: Buffer, resolution: Resolutio
 async function saveAsset(job: JobRow, i: number, file: { mime: string; bytes: Buffer; mock?: boolean }) {
   const ext = file.mime.includes('svg') ? 'svg' : file.mime.includes('mp4') ? 'mp4' : file.mime.includes('jpeg') ? 'jpg' : file.mime === 'image/webp' ? 'webp' : 'png'
   const name = `${job.id}-${i}.${ext}`
-  writeFileSync(join(config.dataDir, 'media', name), file.bytes)
-  await db.run('INSERT INTO assets (job_id, user_id, file, mime, mock, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    job.id, job.user_id, name, file.mime, file.mock ? 1 : 0, Date.now())
+  await putMedia(name, file.bytes, file.mime)
+  const seconds = file.mime === 'video/mp4' ? provider.mp4Seconds(file.bytes) : null
+  await db.run('INSERT INTO assets (job_id, user_id, file, mime, mock, created_at, seconds) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    job.id, job.user_id, name, file.mime, file.mock ? 1 : 0, Date.now(), seconds)
 }
 
 async function succeed(jobId: number, files: { mime: string; bytes: Buffer; mock?: boolean }[], actual?: number, googleUsd?: number) {

@@ -1,6 +1,5 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { Readable } from 'node:stream'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
@@ -16,6 +15,7 @@ import { hashBcryptPassword, isValidNewPassword } from './passwords.ts'
 import { checkPrompt } from './policy.ts'
 import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, type ImageUpscaleSize, normalize, pricingRules, UPCOMING_MODELS, upscaleOptions, type GenerationParams, type Resolution } from './pricing.ts'
 import { mp4Seconds } from './provider.ts'
+import { deleteMedia, getMedia, mediaSize, mediaStore, mediaStream, posterKey, putMedia, readMedia } from './storage.ts'
 import { VOICES, voicePreset, voiceSample, voiceText } from './voices.ts'
 
 // fal.ai models can run only with a fal key (mock mode fakes them).
@@ -72,23 +72,31 @@ api.use('*', async (c, next) => {
   await next()
 })
 
-// Real clip length for the timeline. Files never change, so each is read once.
-const secondsCache = new Map<string, number | null>()
-function clipSeconds(file: string, mime: string): number | null {
-  if (mime !== 'video/mp4') return null
-  if (!secondsCache.has(file)) {
-    try { secondsCache.set(file, mp4Seconds(readFileSync(join(config.dataDir, 'media', file)))) } catch { secondsCache.set(file, null) }
-  }
-  return secondsCache.get(file) ?? null
+// Real clip length for the timeline. It's stored when a clip is saved; clips saved before that
+// get it read from the file once and stored. `measured` stops a file that can't be read from
+// being fetched again on every listing.
+const measured = new Set<string>()
+async function fillSeconds(rows: AssetRow[]) {
+  const todo = rows.filter((r) => r.mime === 'video/mp4' && r.seconds == null && !measured.has(r.file))
+  await Promise.all(todo.map(async (r) => {
+    measured.add(r.file)
+    try {
+      r.seconds = mp4Seconds(await readMedia(r.file))
+      if (r.seconds != null) await db.run('UPDATE assets SET seconds = ? WHERE id = ?', r.seconds, r.id)
+    } catch (err) {
+      console.error('[media] length of', r.file, (err as Error).message)
+    }
+  }))
 }
 
-type AssetRow = { id: number; job_id: number; file: string; mime: string; mock: number; favorite: boolean; name: string | null }
+type AssetRow = { id: number; job_id: number; file: string; mime: string; mock: number; favorite: boolean; name: string | null; seconds: number | null }
 
 // Assets for many jobs in one query instead of one per job.
 async function assetsFor(jobIds: number[], deleted: boolean) {
   const map = new Map<number, AssetRow[]>()
   if (!jobIds.length) return map
-  const rows = await db.all<AssetRow>('SELECT id, job_id, file, mime, mock, favorite, name FROM assets WHERE job_id = ANY(?) AND (deleted_at IS NOT NULL) = ? ORDER BY id', jobIds, deleted)
+  const rows = await db.all<AssetRow>('SELECT id, job_id, file, mime, mock, favorite, name, seconds FROM assets WHERE job_id = ANY(?) AND (deleted_at IS NOT NULL) = ? ORDER BY id', jobIds, deleted)
+  await fillSeconds(rows)
   for (const r of rows) map.set(r.job_id, [...(map.get(r.job_id) ?? []), r])
   return map
 }
@@ -96,7 +104,7 @@ async function assetsFor(jobIds: number[], deleted: boolean) {
 function toView(job: JobRow, assets: AssetRow[], deleted: boolean) {
   const policy = job.policy ? JSON.parse(job.policy) : null
   const params = JSON.parse(job.params)
-  const real = job.kind === 'video' && assets[0] ? clipSeconds(assets[0].file, assets[0].mime) : null
+  const real = job.kind === 'video' && assets[0]?.mime === 'video/mp4' ? assets[0].seconds : null
   return {
     id: job.id, kind: job.kind, modelKey: job.model_key, params, status: job.status,
     seconds: real ?? params.durationSeconds ?? null,
@@ -665,8 +673,13 @@ async function purgeDeletedProjects() {
     })
     // Files go after the rows are gone, so nothing points at a missing file.
     for (const file of files) {
-      rmSync(join(config.dataDir, 'media', file), { force: true })
-      rmSync(join(config.dataDir, 'media', 'posters', `${file}.jpg`), { force: true })
+      try {
+        await deleteMedia(file)
+        await deleteMedia(posterKey(file))
+      } catch (err) {
+        // The rows are gone, so a leftover file is only wasted space; carry on with the rest.
+        console.error('[projects] could not remove', file, (err as Error).message)
+      }
     }
     await audit(null, 'project.purged', { projectId: project.id, userId: project.user_id, files: files.length })
     console.log(`[projects] removed project ${project.id} for good (${files.length} files)`)
@@ -1144,9 +1157,8 @@ app.get('/media/:file', requireUser, async (c) => {
   const bin = c.req.query('bin') === '1'
   const asset = await db.get<{ user_id: number; mime: string }>('SELECT user_id, mime FROM assets WHERE file = ? AND (deleted_at IS NOT NULL) = ?', file, bin)
   if (!asset || (asset.user_id !== user.id && (bin || user.role !== 'admin'))) return c.text('Not found', 404)
-  const path = join(config.dataDir, 'media', file)
-  let size: number
-  try { size = statSync(path).size } catch { return c.text('Not found', 404) }
+  const size = await mediaSize(file)
+  if (size == null) return c.text('Not found', 404)
   // A file is written once and never changed, so the browser can keep it. Streaming with
   // Range support lets a video start playing and seek before the whole file arrives.
   const etag = `"${file}-${size}"`
@@ -1158,51 +1170,47 @@ app.get('/media/:file', requireUser, async (c) => {
     'x-content-type-options': 'nosniff',
   }
   if (!bin && c.req.header('if-none-match') === etag) return c.body(null, 304, headers)
+  if (size === 0) return c.body(null, 200, { ...headers, 'content-length': '0' })
   const range = /^bytes=(\d*)-(\d*)$/.exec(c.req.header('range') ?? '')
   if (range && (range[1] || range[2])) {
     const start = range[1] ? Number(range[1]) : Math.max(size - Number(range[2]), 0)
     const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
     if (start > end || start >= size) return c.body(null, 416, { 'content-range': `bytes */${size}` })
-    return c.body(fileStream(path, start, end), 206, { ...headers, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) })
+    return c.body(await mediaStream(file, start, end), 206, { ...headers, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) })
   }
-  return c.body(fileStream(path, 0, size - 1), 200, { ...headers, 'content-length': String(size) })
+  return c.body(await mediaStream(file, 0, size - 1), 200, { ...headers, 'content-length': String(size) })
 })
 
 // A still of a video (at half a second, past any fade-in), so the gallery shows clips at once
-// and only loads a video when it's played. Made once, kept next to the media, cached for good.
-const posterJobs = new Map<string, Promise<void>>()
+// and only loads a video when it's played. Made once, stored next to the media, cached for good.
+const posterJobs = new Map<string, Promise<Buffer>>()
 app.get('/media/:file/poster', requireUser, async (c) => {
   const user = c.get('user')
   const file = c.req.param('file').replace(/[^\w.-]/g, '')
   const bin = c.req.query('bin') === '1'
   const asset = await db.get<{ user_id: number; mime: string }>('SELECT user_id, mime FROM assets WHERE file = ? AND (deleted_at IS NOT NULL) = ?', file, bin)
   if (!asset || (asset.user_id !== user.id && (bin || user.role !== 'admin')) || !asset.mime.startsWith('video')) return c.text('Not found', 404)
-  const dir = join(config.dataDir, 'media', 'posters')
-  const poster = join(dir, `${file}.jpg`)
-  if (!existsSync(poster)) {
+  let jpg = await getMedia(posterKey(file))
+  if (!jpg) {
     let making = posterJobs.get(file)
     if (!making) {
-      making = frameAt(file, 0.5).then((jpg) => {
-        mkdirSync(dir, { recursive: true })
-        writeFileSync(poster, jpg)
+      making = frameAt(file, 0.5).then(async (made) => {
+        await putMedia(posterKey(file), made, 'image/jpeg')
+        return made
       }).finally(() => posterJobs.delete(file))
       posterJobs.set(file, making)
     }
-    try { await making } catch (err) {
+    try { jpg = await making } catch (err) {
       console.error('[poster]', file, (err as Error).message)
       return c.text('No poster', 404)
     }
   }
-  return c.body(new Uint8Array(readFileSync(poster)), 200, {
+  return c.body(new Uint8Array(jpg), 200, {
     'content-type': 'image/jpeg',
     'cache-control': bin ? 'private, no-store' : 'private, max-age=31536000, immutable',
     'x-content-type-options': 'nosniff',
   })
 })
-
-function fileStream(path: string, start: number, end: number) {
-  return Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream
-}
 
 const dist = resolve(import.meta.dirname, '..', 'dist')
 if (existsSync(dist)) {
@@ -1228,5 +1236,5 @@ if (recovered) console.log(`Refunded ${recovered} job(s) interrupted by the last
 schedulePurge()
 
 serve({ fetch: app.fetch, port: config.port }, () => {
-  console.log(`Studio API on http://localhost:${config.port} · Postgres (Neon) · ${config.mock ? 'MOCK provider (no Google calls)' : 'Vertex AI'}`)
+  console.log(`Studio API on http://localhost:${config.port} · Postgres (Neon) · ${config.mock ? 'MOCK provider (no Google calls)' : 'Vertex AI'} · media on ${mediaStore}`)
 })

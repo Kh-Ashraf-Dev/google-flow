@@ -14,6 +14,15 @@ export const config = {
   // Neon Postgres connection string (the pooled one).
   databaseUrl: process.env.DATABASE_URL ?? '',
   dataDir: process.env.DATA_DIR ? resolve(process.env.DATA_DIR) : resolve(import.meta.dirname, '..', 'data'),
+  // Generated media. With BUCKET_NAME it goes to that S3-compatible bucket (Tigris on Fly sets
+  // BUCKET_NAME, AWS_ENDPOINT_URL_S3, AWS_REGION and the AWS keys); without it, to dataDir/media.
+  media: {
+    bucket: process.env.BUCKET_NAME ?? '',
+    endpoint: process.env.AWS_ENDPOINT_URL_S3 ?? '',
+    region: process.env.AWS_REGION ?? 'auto',
+    // Needed for MinIO and some other S3 servers; Tigris works either way.
+    forcePathStyle: process.env.S3_FORCE_PATH_STYLE === '1',
+  },
   // Without Vertex credentials, generations use the local mock provider.
   mock: !vertexKey.trim() || process.env.MOCK_PROVIDER === '1',
   models: {
