@@ -1,9 +1,8 @@
 // Preset voices for characters, like Flow's voice ingredients. Vertex's video models take no voice
 // input, so a preset reaches Veo/Omni as a text description; the sample you hear is Gemini TTS with
 // a matching voice and style, so the video's voice is close to it, not identical.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { config } from './config.ts'
+import { getMedia, putMedia } from './storage.ts'
 import { generateContent } from './vertex.ts'
 
 export type VoicePreset = {
@@ -113,22 +112,21 @@ export function voiceText(presetId: string | null | undefined, notes: string) {
 const SAMPLE_TEXT = 'أهلاً بيكم. النهارده هنحكي حكاية جميلة من شوارع القاهرة القديمة.'
 const pending = new Map<string, Promise<Buffer>>()
 
-// The sample is made once per voice and kept on disk.
+// The sample is made once per voice and kept with the media (voices/<id>.wav in the bucket).
 export function voiceSample(id: string): Promise<Buffer> {
   const preset = voicePreset(id)
   if (!preset) return Promise.reject(new Error('Unknown voice'))
-  const dir = join(config.dataDir, 'voices')
-  const file = join(dir, `${preset.id}${config.mock ? '-mock' : ''}.wav`)
-  if (existsSync(file)) return Promise.resolve(readFileSync(file))
-  const running = pending.get(file)
+  const key = `voices/${preset.id}${config.mock ? '-mock' : ''}.wav`
+  const running = pending.get(key)
   if (running) return running
   const job = (async () => {
+    const saved = await getMedia(key)
+    if (saved) return saved
     const wav = config.mock ? toneWav(preset.gender === 'male' ? 150 : 260) : await ttsWav(preset)
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(file, wav)
+    await putMedia(key, wav, 'audio/wav')
     return wav
-  })().finally(() => pending.delete(file))
-  pending.set(file, job)
+  })().finally(() => pending.delete(key))
+  pending.set(key, job)
   return job
 }
 
