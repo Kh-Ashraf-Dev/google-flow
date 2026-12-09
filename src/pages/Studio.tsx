@@ -470,6 +470,18 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
     }
   }
 
+  // Try again: the server starts the same generation as a new job, which takes the failed card's place.
+  async function retryJob(jobId: number) {
+    setError('')
+    try {
+      const created = await api<Job[]>(`/jobs/${jobId}/retry`, {})
+      setJobs((previous) => previous.flatMap((job) => job.id === jobId ? created : [job]))
+      refreshMe()
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
+
   async function clearFailed() {
     setError('')
     try {
@@ -1323,7 +1335,7 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
 
   const shownPending = pending.filter((item) => !inBin && activeCollection === null && !inFavorites && (kindFilter === 'all' || kindFilter === item.kind))
   const tile = (j: Job, key: string, compact = false) => (
-    <Tile key={key} job={j} grid={layout === 'grid'} compact={compact} inBin={inBin} onTrash={moveAssetToBin} onDismiss={dismissJob} onRestore={(id) => restoreFromBin('assets', id)} onExtend={extendFrom} onAnimate={selectImage} onEdit={startEdit} onCrop={(job, asset) => setCropImage({ jobId: job.id, assetId: asset.id, url: asset.url })} editImageIds={editImages.map((item) => item.assetId)} collections={collections} activeCollection={activeCollection} onCollectionChange={changeCollectionAsset} onReuse={reusePrompt} onUpscale={upscale} upscaling={upscaling} selectedImageIds={images.map((item) => item.assetId)} onNewScene={(job) => newScene([job.id]).catch((err) => setError(err.message))}
+    <Tile key={key} job={j} grid={layout === 'grid'} compact={compact} inBin={inBin} onTrash={moveAssetToBin} onDismiss={dismissJob} onRetry={retryJob} onRestore={(id) => restoreFromBin('assets', id)} onExtend={extendFrom} onAnimate={selectImage} onEdit={startEdit} onCrop={(job, asset) => setCropImage({ jobId: job.id, assetId: asset.id, url: asset.url })} editImageIds={editImages.map((item) => item.assetId)} collections={collections} activeCollection={activeCollection} onCollectionChange={changeCollectionAsset} onReuse={reusePrompt} onUpscale={upscale} upscaling={upscaling} selectedImageIds={images.map((item) => item.assetId)} onNewScene={(job) => newScene([job.id]).catch((err) => setError(err.message))}
       onEditVideo={editVideo} editingVideoId={source?.mode === 'edit' ? source.job.id : null}
       onFavorite={setFavorite} onRename={renameAsset} onUpscaleImage={upscaleImage} upscalingImage={upscalingImage} imageUpscale={me.imageUpscale}
       onOpenVideo={openClip} onOpenImage={setLightboxId}
@@ -1830,6 +1842,7 @@ type TileProps = {
   inBin: boolean
   onTrash: (assetId: number) => Promise<void>
   onDismiss: (jobId: number) => void
+  onRetry?: (jobId: number) => Promise<void>
   onRestore: (assetId: number) => Promise<void>
   onExtend: (job: Job) => void
   onAnimate: (job: Job, assetId: number) => void
@@ -1973,7 +1986,7 @@ function PendingTile({ prompt, kind, count }: { prompt: string; kind: Kind; coun
   )
 }
 
-function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAnimate, onEdit, onCrop, editImageIds, collections, activeCollection, onCollectionChange, onReuse, onUpscale, upscaling, selectedImageIds, onNewScene, compact = false, onEditVideo, editingVideoId, onFavorite, onRename, onUpscaleImage, upscalingImage, imageUpscale, onOpenVideo, onOpenImage, pickedIds, onPick, dragData }: TileProps) {
+function Tile({ job, grid, inBin, onTrash, onDismiss, onRetry, onRestore, onExtend, onAnimate, onEdit, onCrop, editImageIds, collections, activeCollection, onCollectionChange, onReuse, onUpscale, upscaling, selectedImageIds, onNewScene, compact = false, onEditVideo, editingVideoId, onFavorite, onRename, onUpscaleImage, upscalingImage, imageUpscale, onOpenVideo, onOpenImage, pickedIds, onPick, dragData }: TileProps) {
   const [now, setNow] = useState(() => Date.now())
   const videoRef = useRef<HTMLVideoElement>(null)
   const running = job.status === 'running' || job.status === 'reserved'
@@ -1986,6 +1999,7 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
     : job.params.upscale ? `Upscaled ${job.params.upscale.startsWith('x') ? upscaleLabel(job.params.upscale) : `to ${upscaleLabel(job.params.upscale)}`}`
     : `${job.assets.length || job.params.count} image${(job.assets.length || job.params.count) > 1 ? 's' : ''}`
   const safety = job.error?.startsWith('safety')
+  const [retrying, setRetrying] = useState(false)
 
   function collectionActions(assetId: number) {
     if (activeCollection !== null) return <button className="btn sm secondary" onClick={() => onCollectionChange(activeCollection, assetId, false)}>Remove from collection</button>
@@ -2070,7 +2084,16 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRestore, onExtend, onAni
           <div className="col" style={{ alignItems: 'center', gap: 6, padding: 16, textAlign: 'center' }}>
             <span className="strong">Couldn’t make this {job.kind}</span>
             <span className="small muted">{safety ? 'Google’s safety check stopped it' : job.error} · {job.estimatedCost} credits refunded</span>
-            {!inBin && <button className="btn sm ghost bin-action" onClick={() => onDismiss(job.id)}>Remove</button>}
+            {!inBin && (
+              <div className="row" style={{ gap: 6, justifyContent: 'center' }}>
+                {onRetry && !safety && job.promptOriginal && job.modelKey !== 'upload' && (
+                  <button className="btn sm secondary" disabled={retrying} onClick={() => { setRetrying(true); void onRetry(job.id).finally(() => setRetrying(false)) }}>
+                    {retrying ? 'Starting…' : 'Try again · حاول تاني'}
+                  </button>
+                )}
+                <button className="btn sm ghost bin-action" onClick={() => onDismiss(job.id)}>Remove</button>
+              </div>
+            )}
           </div>
         )}
         {job.status === 'succeeded' && job.kind === 'video' && job.assets[0] && (

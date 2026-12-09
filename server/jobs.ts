@@ -3,7 +3,7 @@ import { audit, dailySpendCapUsd, db, tx } from './db.ts'
 import * as ledger from './ledger.ts'
 import { appendClip, frameAt, lastFrame, modelImage, trimClip } from './media.ts'
 import { voiceText } from './voices.ts'
-import { keywordHit, type CheckResult } from './policy.ts'
+import { checkPrompt, keywordHit, type CheckResult } from './policy.ts'
 import { estimate, IMAGE_UPSCALE_KEY, IMAGE_UPSCALE_SIZES, IMAGE_UPSCALE_USD, imageUpscaleCredits, imageUpscaleTarget, maxReferences, normalize, rule, upscaleOptions, videoCaps, type GenerationParams, type ImageUpscaleSize, type Resolution } from './pricing.ts'
 import * as provider from './provider.ts'
 import { putMedia, readMedia } from './storage.ts'
@@ -404,6 +404,40 @@ export async function createJobs(userId: number, input: CreateJobInput) {
   return [(await getJob(jobId))!]
 }
 
+// Try again on a failed card: the same prompt, settings and media, as one new job in its place.
+// The prompt goes through the content check again. Upscales keep no inputs, so they can't be retried here.
+export async function retryJob(userId: number, jobId: number) {
+  const job = Number.isSafeInteger(jobId) ? await getJob(jobId) : undefined
+  if (!job || job.user_id !== userId || job.status !== 'failed') throw new JobError('Only failed items can be tried again')
+  if (job.error?.startsWith('safety:')) throw new JobError('Google’s safety check stopped this one. Change the prompt and generate again.')
+  if (job.inputs == null || job.project_id == null) throw new JobError('This one can’t be tried again. Start it again from the clip.')
+  const inputs = JSON.parse(job.inputs) as JobInputs
+  const params = JSON.parse(job.params) as GenerationParams
+  const check = await checkPrompt(userId, job.prompt_original)
+  if (!check.allowed) throw new JobError(check.reasonEn || 'This prompt no longer passes the content check')
+  // A "video per image" batch saved every image; this job was the one that started from source_job_id.
+  const images = inputs.images?.mode === 'separate'
+    ? { mode: 'separate' as const, items: [inputs.images.items.find((item) => item.jobId === job.source_job_id) ?? inputs.images.items[0]] }
+    : inputs.images
+  const jobs = await createJobs(userId, {
+    checkId: check.checkId,
+    finalPrompt: job.prompt_final ?? job.prompt_original,
+    // For videos `count` was how many takes the batch made; this replaces one of them. For images it's the image count.
+    params: job.kind === 'video' ? { ...params, count: 1 } : params,
+    sourceJobId: inputs.sourceJobId,
+    sourceAssetId: inputs.sourceAssetId,
+    sceneId: job.scene_id ?? undefined,
+    editImages: inputs.editImages,
+    images,
+    editVideoJobId: inputs.editVideoJobId,
+    projectId: job.project_id,
+    characterIds: inputs.characterIds,
+  })
+  await db.run('UPDATE jobs SET dismissed_at = ? WHERE id = ?', Date.now(), job.id)
+  await audit(userId, 'job.retried', { jobId: job.id, newJobIds: jobs.map((item) => item.id) })
+  return jobs
+}
+
 async function checkCredits(userId: number, credits: number, googleUsd: number) {
   await ledger.lockWallet(await ledger.userWalletId(userId))
   const allowance = await ledger.dailyAllowance(userId)
@@ -613,8 +647,10 @@ async function succeed(jobId: number, files: { mime: string; bytes: Buffer; mock
 }
 
 async function runVideo(jobId: number, model: string, prompt: string, params: Required<GenerationParams>, frame: provider.StartFrame | undefined, references: provider.StartFrame[], video?: provider.StartFrame, endFrame?: provider.StartFrame, joinOnto?: string) {
+  const started = Date.now()
   try {
     const file = await provider.generateVideo(model, prompt, params, frame, references, video, endFrame)
+    const made = Date.now()
     // Bill the length Google actually made, not the one asked for.
     const seconds = file.mime === 'video/mp4' ? provider.mp4Seconds(file.bytes) : null
     if (seconds) {
@@ -624,7 +660,10 @@ async function runVideo(jobId: number, model: string, prompt: string, params: Re
     } else {
       await succeed(jobId, [{ ...file, mock: config.mock }])
     }
+    // Google's time and ours apart, so a slow video shows where the time went.
+    console.log(`[video] job ${jobId} ${model}: model ${Math.round((made - started) / 1000)}s, saving ${Math.round((Date.now() - made) / 1000)}s`)
   } catch (err) {
+    console.log(`[video] job ${jobId} ${model} failed after ${Math.round((Date.now() - started) / 1000)}s: ${err instanceof Error ? err.message : String(err)}`)
     await fail(jobId, err instanceof Error ? err.message : String(err), !!(err as { safety?: boolean })?.safety).catch((e) => console.error('[jobs] fail()', e))
   }
 }

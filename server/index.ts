@@ -7,7 +7,7 @@ import { bodyLimit } from 'hono/body-limit'
 import { login, logout, requireAdmin, requireRole, requireUser, type AppEnv } from './auth.ts'
 import { config } from './config.ts'
 import { audit, dailySpendCapUsd, db, initDb, setDailySpendCapUsd, tx } from './db.ts'
-import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
+import { advanceJob, createJobs, retryJob, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
 import { initLock, owner, ownerPage, siteLock } from './lock.ts'
 import { frameAt, joinClips } from './media.ts'
@@ -296,6 +296,11 @@ api.delete('/jobs/:id', async (c) => {
   const updated = await db.run("UPDATE jobs SET dismissed_at = ? WHERE id = ? AND user_id = ? AND status = 'failed'",
     Date.now(), collectionId(c.req.param('id')), c.get('user').id)
   return updated ? c.json({ ok: true }) : c.json({ error: 'Only failed items can be removed' }, 400)
+})
+
+// Try again on a failed card: returns the new job(s) that replace it.
+api.post('/jobs/:id/retry', async (c) => {
+  return c.json(await jobViews(await retryJob(c.get('user').id, Number(c.req.param('id')))), 201)
 })
 
 api.get('/jobs/:id', async (c) => {

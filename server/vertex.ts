@@ -1,6 +1,7 @@
 // Veo 3.1 on Vertex AI. The Gemini API shut Veo down on 2026-10-22; Vertex keeps the GA
 // models. Auth is a service account: a signed JWT is swapped for a one-hour access token.
 import { createSign } from 'node:crypto'
+import { Agent, fetch as longFetch } from 'undici'
 import { config } from './config.ts'
 
 type ServiceAccount = { client_email: string; private_key: string; project_id: string }
@@ -36,13 +37,19 @@ async function accessToken(): Promise<string> {
   return token.value
 }
 
-async function post(url: string, body: unknown, signal?: AbortSignal): Promise<any> {
-  const res = await fetch(url, {
+// Omni answers only once the whole video is made, on the same request. Node's fetch gives up
+// after 5 minutes without a response ("fetch failed"), while Google keeps making (and billing)
+// the video. This pool waits as long as the job may run; the job's own AbortSignal still ends it.
+const longRequests = new Agent({ headersTimeout: config.jobTimeoutMs, bodyTimeout: config.jobTimeoutMs })
+
+async function post(url: string, body: unknown, signal?: AbortSignal, long = false): Promise<any> {
+  const init = {
     method: 'POST',
     headers: { authorization: `Bearer ${await accessToken()}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),
     signal,
-  })
+  }
+  const res = long ? await longFetch(url, { ...init, dispatcher: longRequests }) : await fetch(url, init)
   const json: any = await res.json().catch(() => ({}))
   if (!res.ok) throw Object.assign(new Error(json?.error?.message ?? `Vertex returned ${res.status}`), { status: res.status })
   return json
@@ -131,7 +138,7 @@ export async function upscaleGeminiImage(model: string, image: Image, size: '2K'
 
 async function omniVideo(body: unknown) {
   const url = `https://aiplatform.googleapis.com/v1beta1/projects/${serviceAccount().project_id}/locations/global/interactions`
-  const result = await post(url, body, AbortSignal.timeout(config.jobTimeoutMs))
+  const result = await post(url, body, AbortSignal.timeout(config.jobTimeoutMs), true)
   const steps: { type: string; content?: OmniContent[] }[] = result.steps ?? []
   for (const step of steps) {
     if (step.type !== 'model_output') continue
