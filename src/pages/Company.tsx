@@ -3,7 +3,7 @@ import { api, fmt } from '../api.ts'
 import { AuditLog, Tabs, UsageReport, type AuditEntry, type Report } from './Reports.tsx'
 
 // The owner company's page: usage, money and the audit log, and the client's admin accounts.
-// Nothing here changes anyone's credits or content.
+// Nothing here changes anyone's credits or content; it does set the platform's daily Google spend cap.
 type Overview = {
   pool: number
   spentToday: number
@@ -51,12 +51,59 @@ export function Company() {
           <div className="stat"><span className="faint small">Google cost today</span><span className="v num">${ov.googleUsdToday.toFixed(2)}</span><span className="faint small">daily cap ${ov.dailySpendCapUsd}</span></div>
           <div className="stat"><span className="faint small">Google cost · {days === 1 ? 'today' : `${days} days`}</span><span className="v num">${ov.report.googleUsd.toFixed(2)}</span><span className="faint small num">{fmt(ov.report.total)} credits</span></div>
         </div>
+        <SpendCap cap={ov.dailySpendCapUsd} usedToday={ov.googleUsdToday} onSaved={load} />
         <Tabs<Tab> value={tab} onChange={setTab} tabs={[['usage', 'Usage'], ['admins', 'Admins'], ['audit', 'Audit log']]} />
         {tab === 'usage' && <UsageReport report={ov.report} days={days} onDays={setDays} />}
         {tab === 'admins' && <Admins admins={ov.admins} onCreated={load} />}
         {tab === 'audit' && <AuditLog entries={ov.audit} />}
       </>}
     </div>
+  )
+}
+
+// The platform's daily Google spend cap: once today's Google cost reaches it, generating
+// stops for everyone until tomorrow. Only the owner company sets it.
+function SpendCap({ cap, usedToday, onSaved }: { cap: number; usedToday: number; onSaved: () => Promise<void> }) {
+  const [value, setValue] = useState(String(cap))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  // Keep the field in step with the server unless the owner is typing a new value.
+  const [lastCap, setLastCap] = useState(cap)
+  if (cap !== lastCap) { setLastCap(cap); setValue(String(cap)) }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const usd = Number(value)
+    if (value.trim() === '' || !Number.isFinite(usd) || usd < 0) { setError('Enter an amount in USD'); return }
+    if (usd < usedToday && !confirm(`Today's Google cost is already $${usedToday.toFixed(2)}. A cap of $${usd} stops all generating right away. Continue?`)) return
+    setSaving(true)
+    setError('')
+    setSuccess('')
+    try {
+      await api('/company/spend-cap', { usd }, 'PUT')
+      setSuccess(`Daily cap set to $${usd}.`)
+      await onSaved()
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <form className="card" onSubmit={submit}>
+      <h3>Daily Google spend cap</h3>
+      <span className="faint small">When today's Google cost reaches this amount, generating stops for everyone until tomorrow. Admins see it but can't change it.</span>
+      <div className="row" style={{ marginTop: 10 }}>
+        <label className="field" style={{ maxWidth: 200 }}><span>Cap (USD per day)</span>
+          <input className="input num" type="number" min={0} max={100000} step="any" value={value} onChange={(e) => setValue(e.target.value)} disabled={saving} />
+        </label>
+        <button className="btn" disabled={saving || Number(value) === cap}>{saving ? 'Saving…' : 'Save cap'}</button>
+        {success && <span className="small" role="status">{success}</span>}
+      </div>
+      {error && <div className="error-text" role="alert">{error}</div>}
+    </form>
   )
 }
 

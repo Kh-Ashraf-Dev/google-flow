@@ -7,7 +7,7 @@ import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { login, logout, requireAdmin, requireRole, requireUser, type AppEnv } from './auth.ts'
 import { config } from './config.ts'
-import { audit, db, initDb, tx } from './db.ts'
+import { audit, dailySpendCapUsd, db, initDb, setDailySpendCapUsd, tx } from './db.ts'
 import { advanceJob, createJobs, getJob, googleSpendToday, JobError, MAX_IMAGE_BYTES, ownProject, saveFrame, trimVideo, uploadImage, upscaleImage, upscaleVideo, recordBlocked, recoverInterruptedJobs, type CreateJobInput, type JobInputs, type JobRow } from './jobs.ts'
 import * as ledger from './ledger.ts'
 import { initLock, owner, ownerPage, siteLock } from './lock.ts'
@@ -118,6 +118,11 @@ async function jobViews<T extends JobRow>(jobs: T[], deleted = false) {
 
 const jobView = async (job: JobRow) => (await jobViews([job]))[0]
 
+async function budgetPct() {
+  const cap = await dailySpendCapUsd()
+  return cap > 0 ? Math.min(100, Math.round((await googleSpendToday()) / cap * 100)) : 100
+}
+
 api.get('/me', async (c) => {
   const user = c.get('user')
   const w = await ledger.userWalletId(user.id)
@@ -128,7 +133,7 @@ api.get('/me', async (c) => {
     allowance: await ledger.dailyAllowance(user.id),
     // How much of the platform's daily Google budget is used, in percent (no dollar amounts),
     // so the Studio can warn before generating stops for the day.
-    platformBudgetPct: Math.min(100, Math.round((await googleSpendToday()) / config.dailySpendCapUsd * 100)),
+    platformBudgetPct: await budgetPct(),
     mock: config.mock,
     // fal models stay locked until FAL_KEY is set (mock mode fakes them, so they stay open there).
     pricing: falReady() ? pricingRules() : pricingRules().filter((r) => r.caps?.provider !== 'fal.ai'),
@@ -790,7 +795,7 @@ admin.get('/overview', async (c) => {
     pool: await ledger.balance(org),
     spentToday: await ledger.spentSince(null, today),
     googleUsdToday: google.s,
-    dailySpendCapUsd: config.dailySpendCapUsd,
+    dailySpendCapUsd: await dailySpendCapUsd(),
     jobsToday: Object.fromEntries(jobsToday.map((r) => [r.status, r.n])),
     departments: await db.all('SELECT id, name FROM departments ORDER BY name'),
     users: await Promise.all(users.map(async (u) => {
@@ -1085,12 +1090,26 @@ company.get('/overview', async (c) => {
     pool: await ledger.balance(await ledger.orgWalletId()),
     spentToday: await ledger.spentSince(null, today),
     googleUsdToday: google.s,
-    dailySpendCapUsd: config.dailySpendCapUsd,
+    dailySpendCapUsd: await dailySpendCapUsd(),
     report: await usageReport(c.req.query('days')),
     admins: await db.all(`SELECT id, name, email, disabled FROM users WHERE role = 'admin' ORDER BY name`),
     audit: await db.all(`SELECT a.id, a.action, a.details, a.created_at AS "createdAt", u.name FROM audit_logs a
       LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.id DESC LIMIT 200`),
   })
+})
+
+// The platform's daily Google spend cap. Generating stops for the day once it's reached.
+company.put('/spend-cap', async (c) => {
+  const body = await c.req.json<{ usd?: unknown }>().catch(() => null)
+  const usd = Number(body?.usd)
+  if (body?.usd === '' || body?.usd == null || !Number.isFinite(usd) || usd < 0 || usd > 100_000) {
+    return c.json({ error: 'Enter an amount from 0 to 100,000 USD' }, 400)
+  }
+  const value = Math.round(usd * 100) / 100
+  const before = await dailySpendCapUsd()
+  await setDailySpendCapUsd(value, c.get('user').id)
+  await audit(c.get('user').id, 'spend_cap.changed', { from: before, to: value })
+  return c.json({ dailySpendCapUsd: value })
 })
 
 company.post('/admins', async (c) => {

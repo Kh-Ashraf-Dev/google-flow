@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { config } from './config.ts'
-import { audit, db, tx } from './db.ts'
+import { audit, dailySpendCapUsd, db, tx } from './db.ts'
 import * as ledger from './ledger.ts'
 import { appendClip, frameAt, lastFrame, modelImage, trimClip } from './media.ts'
 import { voiceText } from './voices.ts'
@@ -412,8 +412,9 @@ async function checkCredits(userId: number, credits: number, googleUsd: number) 
     throw new JobError(`This needs ${credits} credits but you have ${allowance.remaining} left today.`)
   }
   await db.get('SELECT pg_advisory_xact_lock(8787, 1)')
-  if ((await googleSpendToday()) + googleUsd > config.dailySpendCapUsd) {
-    throw new JobError(`The platform hit today’s Google spend cap ($${config.dailySpendCapUsd}). Try again tomorrow or raise the cap.`)
+  const cap = await dailySpendCapUsd()
+  if ((await googleSpendToday()) + googleUsd > cap) {
+    throw new JobError(`The platform hit today’s Google spend cap ($${cap}). Try again tomorrow or raise the cap.`)
   }
 }
 

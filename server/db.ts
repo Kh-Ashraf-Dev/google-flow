@@ -76,6 +76,20 @@ export async function audit(actorId: number | null, action: string, details: unk
     actorId, action, details == null ? null : JSON.stringify(details), Date.now())
 }
 
+// The daily Google spend cap in USD. The owner company sets it on its page; until it does,
+// DAILY_SPEND_CAP_USD (a Fly secret) applies.
+export async function dailySpendCapUsd(): Promise<number> {
+  const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'daily_spend_cap_usd'")
+  const n = Number(row?.value)
+  return row && Number.isFinite(n) && n >= 0 ? n : config.dailySpendCapUsd
+}
+
+export async function setDailySpendCapUsd(usd: number, actorId: number) {
+  await db.run(`INSERT INTO settings (key, value, updated_by, updated_at) VALUES ('daily_spend_cap_usd', ?, ?, ?)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`,
+    String(usd), actorId, Date.now())
+}
+
 // Times are epoch milliseconds (BIGINT). Ids allow explicit values so data copied from the
 // old SQLite file keeps its ids; scripts/sqlite-to-neon.mjs resets the sequences after.
 const SCHEMA = `
@@ -305,6 +319,8 @@ export async function initDb() {
     -- A preset voice for a character (server/voices.ts); the voice text is extra notes on top of it.
     -- After the CREATE, so a brand-new database starts too.
     ALTER TABLE characters ADD COLUMN IF NOT EXISTS voice_id TEXT;
+    -- Platform settings the owner company changes from its page (the daily Google spend cap).
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by INTEGER, updated_at BIGINT NOT NULL);
   `)
   await moveIntoProjects()
   await seed()
