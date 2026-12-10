@@ -19,7 +19,11 @@ type Policy = {
   rules: { id: number; name: string; description: string; action: 'block' | 'review'; active: number }[]
   keywords: { id: number; word: string }[]
 }
-type Tab = 'overview' | 'people' | 'usage' | 'policy' | 'activity'
+type GoogleLog = {
+  rejections: { id: number; kind: string; modelKey: string; prompt: string; userName: string; createdAt: number; code: string; reasonAr: string; googleMessage: string }[]
+  phrases: { id: number; phrase: string }[]
+}
+type Tab = 'overview' | 'people' | 'usage' | 'policy' | 'google' | 'activity'
 
 const STATUS: Record<string, [string, string]> = {
   running: ['Running', 'accent'], reserved: ['Starting', 'accent'], succeeded: ['Done', 'success'], failed: ['Refunded', 'danger'], blocked: ['Blocked', 'danger'],
@@ -29,6 +33,7 @@ export function Admin({ refreshMe }: AppProps) {
   const [ov, setOv] = useState<Overview | null>(null)
   const [policy, setPolicy] = useState<Policy | null>(null)
   const [report, setReport] = useState<Report | null>(null)
+  const [google, setGoogle] = useState<GoogleLog | null>(null)
   const [days, setDays] = useState(7)
   const [tab, setTab] = useState<Tab>('overview')
   const [amounts, setAmounts] = useState<Record<number, string>>({})
@@ -39,7 +44,8 @@ export function Admin({ refreshMe }: AppProps) {
   const [passwordNotice, setPasswordNotice] = useState('')
 
   const load = useCallback(async () => {
-    const [o, p, r] = await Promise.all([api<Overview>('/admin/overview'), api<Policy>('/admin/policy'), api<Report>(`/admin/report?days=${days}`)])
+    const [o, p, r, g] = await Promise.all([api<Overview>('/admin/overview'), api<Policy>('/admin/policy'), api<Report>(`/admin/report?days=${days}`), api<GoogleLog>('/admin/google')])
+    setGoogle(g)
     setOv(o)
     setPolicy(p)
     setReport(r)
@@ -86,7 +92,7 @@ export function Admin({ refreshMe }: AppProps) {
         </div>
       </div>
       <Tabs<Tab> value={tab} onChange={setTab} tabs={[
-        ['overview', 'Overview', ov.requests.length], ['people', 'People'], ['usage', 'Usage'], ['policy', 'Content policy'], ['activity', 'Audit log'],
+        ['overview', 'Overview', ov.requests.length], ['people', 'People'], ['usage', 'Usage'], ['policy', 'Content policy'], ['google', 'Google refusals'], ['activity', 'Audit log'],
       ]} />
       {error && <div className="error-text">{error}</div>}
 
@@ -262,6 +268,8 @@ export function Admin({ refreshMe }: AppProps) {
           </div>
         </div>
       )}
+
+      {tab === 'google' && google && <GoogleRefusals log={google} act={act} />}
 
       {tab === 'activity' && <AuditLog entries={ov.audit} />}
     </div>
@@ -444,5 +452,55 @@ function Allocate({ onGive }: { onGive: (n: number) => void }) {
       <input className="input num input-sm" style={{ width: 84 }} placeholder="500" aria-label="Credits to give" value={v} onChange={(e) => setV(e.target.value)} />
       <button className="btn sm secondary" disabled={!(Number(v) > 0)}>Give</button>
     </form>
+  )
+}
+
+// What Google's own filter refused (on top of the Ministry's policy), and the wording the prompt
+// check warns about. A new kind of refusal here is a phrase to add, so the next person is warned first.
+function GoogleRefusals({ log, act }: { log: GoogleLog; act: (fn: () => Promise<unknown>) => Promise<void> }) {
+  const [phrase, setPhrase] = useState('')
+  const [open, setOpen] = useState<number | null>(null)
+  return (
+    <div className="col" style={{ gap: 16 }}>
+      <div className="card">
+        <div className="col" style={{ gap: 2 }}>
+          <h3>Words Google tends to refuse</h3>
+          <span className="faint small">A prompt with one of these gets a warning before Generate, with a safer wording. The person can still generate anyway.</span>
+          <span className="faint small rtl" dir="rtl">البرومت اللي فيه كلمة من دول بيظهر قبله تحذير وصياغة أأمن، والمستخدم يقدر يولّد برضه.</span>
+        </div>
+        <form className="row" style={{ flexWrap: 'nowrap' }} onSubmit={(e) => { e.preventDefault(); if (phrase.trim()) void act(async () => { await api('/admin/google/phrases', { phrase }); setPhrase('') }) }}>
+          <input className="input" dir="auto" placeholder="Add a word or phrase" value={phrase} onChange={(e) => setPhrase(e.target.value)} />
+          <button className="btn sm secondary" disabled={!phrase.trim()}>Add</button>
+        </form>
+        <div className="chips">
+          {log.phrases.map((p) => (
+            <span key={p.id} className="chip" dir="auto">{p.phrase}<button aria-label={`Remove ${p.phrase}`} onClick={() => act(() => api(`/admin/google/phrases/${p.id}`, undefined, 'DELETE'))}>×</button></span>
+          ))}
+        </div>
+      </div>
+
+      <div className="card tight">
+        <h3 className="card-head">Refused by Google · latest {log.rejections.length}</h3>
+        <div className="table-wrap">
+          <table className="table">
+            <thead><tr><th>Who</th><th>Prompt</th><th>Why</th><th className="r">When</th></tr></thead>
+            <tbody>
+              {log.rejections.map((r) => (
+                <tr key={r.id} style={{ cursor: 'pointer', verticalAlign: 'top' }} onClick={() => setOpen(open === r.id ? null : r.id)}>
+                  <td className="nowrap">{r.userName}<div className="faint small">{r.modelKey}</div></td>
+                  <td className={open === r.id ? 'small muted' : 'small muted ellipsis'} dir="auto" style={open === r.id ? { whiteSpace: 'pre-wrap' } : undefined}>{r.prompt}</td>
+                  <td className="small" style={{ minWidth: 260 }}>
+                    <span className="rtl" dir="rtl">{r.reasonAr}</span>
+                    {open === r.id && <div className="faint small" style={{ marginTop: 6 }}>Google: {r.googleMessage}</div>}
+                  </td>
+                  <td className="r faint small num nowrap">{timeAgo(r.createdAt)}</td>
+                </tr>
+              ))}
+              {log.rejections.length === 0 && <tr><td colSpan={4} className="faint small">Google hasn’t refused anything yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   )
 }

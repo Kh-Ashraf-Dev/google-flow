@@ -1,3 +1,4 @@
+import { explainGoogleRejection } from './googleFilter.ts'
 import { config } from './config.ts'
 import { audit, dailySpendCapUsd, db, tx } from './db.ts'
 import * as ledger from './ledger.ts'
@@ -409,7 +410,7 @@ export async function createJobs(userId: number, input: CreateJobInput) {
 export async function retryJob(userId: number, jobId: number) {
   const job = Number.isSafeInteger(jobId) ? await getJob(jobId) : undefined
   if (!job || job.user_id !== userId || job.status !== 'failed') throw new JobError('Only failed items can be tried again')
-  if (job.error?.startsWith('safety:')) throw new JobError('Google’s safety check stopped this one. Change the prompt and generate again.')
+  if (job.error?.startsWith('safety:') || explainGoogleRejection(job.error)) throw new JobError('Google’s safety check stopped this one. Change the prompt and generate again.')
   if (job.inputs == null || job.project_id == null) throw new JobError('This one can’t be tried again. Start it again from the clip.')
   const inputs = JSON.parse(job.inputs) as JobInputs
   const params = JSON.parse(job.params) as GenerationParams
@@ -690,6 +691,8 @@ export async function recoverInterruptedJobs() {
 }
 
 async function fail(jobId: number, reason: string, safety: boolean) {
+  // Omni's refusals come back as a plain error, not a safety flag: read Google's wording.
+  safety ||= explainGoogleRejection(reason) != null
   const job = await tx(async () => {
     const job = (await db.get<JobRow>('SELECT * FROM jobs WHERE id = ? FOR UPDATE', jobId))!
     if (job.status !== 'reserved' && job.status !== 'running') return null

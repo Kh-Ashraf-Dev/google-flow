@@ -108,6 +108,7 @@ h3 { font-size: 16px; font-weight: 500; margin: 0; }
 
 .notice { border-radius: var(--r-lg); padding: 14px; display: flex; gap: 12px; }
 .notice.danger { background: var(--danger-bg); border: 1px solid var(--danger-line); }
+.notice.warn { background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
 .notice.info { background: var(--bg-raised); border: 1px solid var(--border); }
 .error-text { color: var(--danger); font-size: 13px; }
 

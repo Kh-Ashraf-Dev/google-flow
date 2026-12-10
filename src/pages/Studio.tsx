@@ -241,6 +241,8 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
   const checkedAt = useRef(0)
   // The text a kept check was made for (the prompt with its quick picks).
   const checkedText = useRef('')
+  // A prompt Google may refuse waits for Generate anyway; this holds the text that was let through.
+  const riskAccepted = useRef('')
   const [finalPrompt, setFinalPrompt] = useState('')
   const [cost, setCost] = useState<number | null>(null)
   // Generate never locks the composer: each press shows a card while its prompt is checked and
@@ -1217,6 +1219,11 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
         putBack()
         return
       }
+      // Wording Google's own filter tends to refuse: stop and say so before credits are spent.
+      if (checked.googleRisk && riskAccepted.current !== text) {
+        putBack()
+        return
+      }
       const request = {
         checkId: checked.checkId, finalPrompt: checkedPrompt, params: sent.params,
         editImages: sent.editImages.length ? sent.editImages.map(({ jobId, assetId }) => ({ jobId, assetId })) : undefined,
@@ -1591,6 +1598,30 @@ export function Studio({ me, refreshMe, navigate, projectId, view }: AppProps & 
                     <button className="btn sm secondary" style={{ alignSelf: 'flex-start' }} onClick={() => { setPrompt(check.safeAlternative); setCheck(null) }}>Use this prompt</button>
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {check?.allowed && check.googleRisk && riskAccepted.current !== checkedText.current && (
+            <div className="notice warn">
+              <div className="col" style={{ gap: 8, flex: 1 }}>
+                <span className="strong">Google may refuse this prompt · جوجل ممكن يرفض البرومت ده</span>
+                <span className="small rtl" dir="rtl">{check.googleRisk.warningAr}</span>
+                {check.googleRisk.phrases.length > 0 && (
+                  <div className="chips">{check.googleRisk.phrases.map((p) => <span key={p} className="chip" dir="auto">{p}</span>)}</div>
+                )}
+                {check.googleRisk.safePrompt && (
+                  <div className="suggestion" style={{ background: 'var(--bg-raised)' }}>
+                    <span className="label">Safer wording · صياغة أأمن</span>
+                    <span className="small" dir="auto">{check.googleRisk.safePrompt}</span>
+                  </div>
+                )}
+                <div className="row" style={{ gap: 6 }}>
+                  {check.googleRisk.safePrompt && (
+                    <button className="btn sm secondary" onClick={() => { setPrompt(check.googleRisk!.safePrompt); setCheck(null) }}>Use this wording · استخدم الصياغة دي</button>
+                  )}
+                  <button className="btn sm ghost" onClick={() => { riskAccepted.current = checkedText.current; void generate() }}>Generate anyway · ولّد برضه</button>
+                </div>
               </div>
             </div>
           )}
@@ -1998,7 +2029,7 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRetry, onRestore, onExte
   const label = job.kind === 'video' ? (job.params.extendedSeconds ? `↪ Extended · ${clock(clipSeconds(job))} · ${job.params.resolution}` : `${job.params.durationSeconds}s · ${job.params.resolution} · ${job.params.aspectRatio}`)
     : job.params.upscale ? `Upscaled ${job.params.upscale.startsWith('x') ? upscaleLabel(job.params.upscale) : `to ${upscaleLabel(job.params.upscale)}`}`
     : `${job.assets.length || job.params.count} image${(job.assets.length || job.params.count) > 1 ? 's' : ''}`
-  const safety = job.error?.startsWith('safety')
+  const safety = job.error?.startsWith('safety') || !!job.errorHint
   const [retrying, setRetrying] = useState(false)
 
   function collectionActions(assetId: number) {
@@ -2083,7 +2114,12 @@ function Tile({ job, grid, inBin, onTrash, onDismiss, onRetry, onRestore, onExte
         {job.status === 'failed' && (
           <div className="col" style={{ alignItems: 'center', gap: 6, padding: 16, textAlign: 'center' }}>
             <span className="strong">Couldn’t make this {job.kind}</span>
-            <span className="small muted">{safety ? 'Google’s safety check stopped it' : job.error} · {job.estimatedCost} credits refunded</span>
+            {job.errorHint
+              ? <>
+                <span className="small rtl" dir="rtl">{job.errorHint.ar}</span>
+                <span className="small muted">{job.estimatedCost} credits refunded</span>
+              </>
+              : <span className="small muted">{safety ? 'Google’s safety check stopped it' : job.error} · {job.estimatedCost} credits refunded</span>}
             {!inBin && (
               <div className="row" style={{ gap: 6, justifyContent: 'center' }}>
                 {onRetry && !safety && job.promptOriginal && job.modelKey !== 'upload' && (

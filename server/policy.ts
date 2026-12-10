@@ -1,11 +1,14 @@
 import { db } from './db.ts'
 import { reviewPrompt, type PolicyRuleInput, type PromptReview } from './provider.ts'
+import { riskPhraseHits } from './googleFilter.ts'
 
 export type CheckResult = PromptReview & {
   checkId: number
   blockedBy: 'keyword' | 'ai' | null
   keyword?: string
   rules: { id: number; name: string; action: string }[]
+  // Wording Google's own filter may refuse: phrases from the admins' list, and the AI's note.
+  googleRisk: { phrases: string[]; warningAr: string; safePrompt: string } | null
 }
 
 export function activeRules(): Promise<PolicyRuleInput[]> {
@@ -33,14 +36,24 @@ export async function checkPrompt(userId: number, prompt: string): Promise<Check
       allowed: false, needsReview: false, ruleIds: [],
       reasonEn: `“${kw}” is on the Ministry’s blocklist.`, reasonAr: `كلمة «${kw}» ممنوعة في سياسة المحتوى.`,
       enhancedPrompt: '', safeAlternative: '', sourceLanguage: /[؀-ۿ]/.test(prompt) ? 'ar' : 'en',
+      googleWarningAr: '', googleSafePrompt: '',
     }
     blockedBy = 'keyword'
   } else {
     review = await reviewPrompt(prompt, rules)
     if (!review.allowed) blockedBy = 'ai'
   }
+  const phrases = review.allowed ? await riskPhraseHits(prompt) : []
+  const googleRisk = review.allowed && (phrases.length || review.googleWarningAr)
+    ? {
+      phrases,
+      warningAr: review.googleWarningAr ||
+        'البرومت فيه كلام جوجل غالباً بيرفضه، زي وصف الفيديو على إنه بث تلفزيوني أو نشرة أخبار. لو اترفض هيرجعلك الكريديت، بس الأحسن تغيّر الصياغة.',
+      safePrompt: review.googleSafePrompt,
+    }
+    : null
   const matched = rules.filter((r) => review.ruleIds.includes(r.id)).map((r) => ({ id: r.id, name: r.name, action: r.action }))
   const checkId = await db.insert(`INSERT INTO prompt_checks (user_id, prompt, enhanced, allowed, result, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-    userId, prompt, review.enhancedPrompt, review.allowed ? 1 : 0, JSON.stringify({ ...review, blockedBy, keyword: kw, rules: matched }), Date.now())
-  return { ...review, checkId, blockedBy, keyword: kw, rules: matched }
+    userId, prompt, review.enhancedPrompt, review.allowed ? 1 : 0, JSON.stringify({ ...review, blockedBy, keyword: kw, rules: matched, googleRisk }), Date.now())
+  return { ...review, checkId, blockedBy, keyword: kw, rules: matched, googleRisk }
 }

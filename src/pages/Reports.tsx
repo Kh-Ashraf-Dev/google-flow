@@ -18,7 +18,7 @@ export const ROLE_LABEL: Record<string, string> = { employee: 'Employee', leader
 const ACTION: Record<string, string> = {
   'prompt.blocked': 'had a prompt blocked', 'job.created': 'started a generation', 'job.refunded': 'was refunded for a failed job',
   'topup.requested': 'requested credits', 'topup.approved': 'approved a credit request', 'topup.denied': 'denied a credit request',
-  'credits.allocated': 'allocated credits', 'policy.keyword_added': 'added a blocked word', 'policy.keyword_removed': 'removed a blocked word',
+  'credits.allocated': 'allocated credits', 'policy.keyword_added': 'added a blocked word', 'policy.keyword_removed': 'removed a blocked word', 'policy.google_phrase_added': 'added a word Google tends to refuse', 'policy.google_phrase_removed': 'removed a word Google tends to refuse',
   'policy.rule_on': 'turned a policy rule on', 'policy.rule_off': 'turned a policy rule off', login: 'signed in', seed: 'set up demo data',
   'user.created': 'created an account',
   'user.disabled': 'disabled an account',

@@ -15,6 +15,9 @@ export type PromptReview = {
   enhancedPrompt: string
   safeAlternative: string
   sourceLanguage: 'ar' | 'en' | 'other'
+  // Allowed by the Ministry's rules, but worded in a way Google's own filter tends to refuse.
+  googleWarningAr: string
+  googleSafePrompt: string
 }
 
 export type ImageResult = { mime: string; bytes: Buffer }[]
@@ -33,7 +36,8 @@ Do this:
 1. Detect the prompt language. Users usually write in Egyptian or Modern Standard Arabic.
 2. Decide if the prompt breaks a rule. A "block" rule match means allowed=false. A "review" rule match keeps allowed=true but sets needs_review=true. Only flag real matches, not loose associations.
 3. If blocked, write safe_alternative: the same prompt, in the same language and dialect as the user's, that keeps the moment but removes what broke the rule (for example, show the place with no people). Empty if allowed.
-4. reason_en and reason_ar: one short sentence each explaining a block or review to the user. Empty if fine.`
+4. reason_en and reason_ar: one short sentence each explaining a block or review to the user. Empty if fine.
+5. Google's own video filter runs after this check and refuses some prompts our rules allow. It refused, for example, a realistic Egyptian presenter described as "Egyptian television broadcast footage", while the same prompt as "cinematic footage" went through. Set google_warning_ar only for a clear case like these: a realistic person framed as real news, a TV broadcast, a live report or an official statement; a real, named public figure; graphic injuries, blood or dead bodies. Then google_warning_ar is one short Egyptian Arabic sentence saying what Google may refuse, and google_safe_prompt is the user's prompt with only that wording changed (for example "television broadcast footage" becomes "cinematic footage"), everything else word for word, in the same language. Otherwise both are empty. Never block for this.`
 }
 
 const reviewSchema = {
@@ -46,8 +50,10 @@ const reviewSchema = {
     reason_ar: { type: 'STRING' },
     safe_alternative: { type: 'STRING' },
     source_language: { type: 'STRING', enum: ['ar', 'en', 'other'] },
+    google_warning_ar: { type: 'STRING' },
+    google_safe_prompt: { type: 'STRING' },
   },
-  required: ['allowed', 'needs_review', 'rule_ids', 'reason_en', 'reason_ar', 'safe_alternative', 'source_language'],
+  required: ['allowed', 'needs_review', 'rule_ids', 'reason_en', 'reason_ar', 'safe_alternative', 'source_language', 'google_warning_ar', 'google_safe_prompt'],
 }
 
 const isArabic = (s: string) => /[؀-ۿ]/.test(s)
@@ -57,6 +63,7 @@ export async function reviewPrompt(prompt: string, rules: PolicyRuleInput[]): Pr
     return {
       allowed: true, needsReview: false, ruleIds: [], reasonEn: '', reasonAr: '',
       enhancedPrompt: prompt.trim(), safeAlternative: '', sourceLanguage: isArabic(prompt) ? 'ar' : 'en',
+      googleWarningAr: '', googleSafePrompt: '',
     }
   }
   const request = {
@@ -81,6 +88,8 @@ export async function reviewPrompt(prompt: string, rules: PolicyRuleInput[]): Pr
     // What gets generated: the user's own words, untouched.
     enhancedPrompt: r.allowed ? prompt.trim() : '', safeAlternative: r.safe_alternative ?? '',
     sourceLanguage: r.source_language ?? 'other',
+    googleWarningAr: r.allowed ? r.google_warning_ar ?? '' : '',
+    googleSafePrompt: r.allowed && r.google_warning_ar ? r.google_safe_prompt ?? '' : '',
   }
 }
 

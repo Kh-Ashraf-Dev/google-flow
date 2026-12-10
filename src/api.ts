@@ -64,6 +64,8 @@ export type Check = {
   safeAlternative: string
   sourceLanguage: 'ar' | 'en' | 'other'
   rules: { id: number; name: string; action: string }[]
+  // Allowed, but worded in a way Google's own filter tends to refuse.
+  googleRisk: { phrases: string[]; warningAr: string; safePrompt: string } | null
 }
 
 export type Job = {
@@ -77,6 +79,8 @@ export type Job = {
   estimatedCost: number
   actualCost: number | null
   error: string | null
+  // Google's refusal explained, with what to change.
+  errorHint: { code: string; ar: string; en: string } | null
   needsReview: boolean
   createdAt: number
   completedAt: number | null

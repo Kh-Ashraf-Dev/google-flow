@@ -13,6 +13,7 @@ import { initLock, owner, ownerPage, siteLock } from './lock.ts'
 import { frameAt, joinClips } from './media.ts'
 import { hashBcryptPassword, isValidNewPassword } from './passwords.ts'
 import { checkPrompt } from './policy.ts'
+import { explainGoogleRejection } from './googleFilter.ts'
 import { estimate, IMAGE_UPSCALE_SIZES, imageUpscaleCredits, loadPricing, type ImageUpscaleSize, normalize, pricingRules, UPCOMING_MODELS, upscaleOptions, type GenerationParams, type Resolution } from './pricing.ts'
 import { mp4Seconds } from './provider.ts'
 import { deleteMedia, getMedia, mediaSize, mediaStore, mediaStream, posterKey, putMedia, readMedia } from './storage.ts'
@@ -112,6 +113,8 @@ function toView(job: JobRow, assets: AssetRow[], deleted: boolean) {
     sourceJobId: job.source_job_id, sceneId: job.scene_id, batchId: job.batch_id ?? job.id,
     promptOriginal: job.prompt_original, promptFinal: job.prompt_final,
     estimatedCost: job.estimated_cost, actualCost: job.actual_cost, error: job.error,
+    // Google's refusal, said in Arabic with what to change.
+    errorHint: job.status === 'failed' ? explainGoogleRejection(job.error) : null,
     needsReview: !!policy?.needsReview, reason: policy?.reasonEn || null,
     createdAt: job.created_at, completedAt: job.completed_at,
     assets: assets.map((a) => ({ id: a.id, url: `/media/${a.file}${deleted ? '?bin=1' : ''}`, mime: a.mime, mock: !!a.mock, favorite: a.favorite, name: a.name })),
@@ -1054,6 +1057,37 @@ admin.post('/policy/rules/:id', async (c) => {
   const { active } = await c.req.json<{ active: boolean }>()
   await db.run('UPDATE policy_rules SET active = ? WHERE id = ?', active ? 1 : 0, Number(c.req.param('id')))
   await audit(c.get('user').id, active ? 'policy.rule_on' : 'policy.rule_off', { ruleId: Number(c.req.param('id')) })
+  return c.json({ ok: true })
+})
+
+// Prompts Google's own filter refused, newest first, and the wording the prompt check warns about.
+admin.get('/google', async (c) => {
+  const failed = await db.all<{ id: number; kind: string; model_key: string; prompt_original: string; prompt_final: string | null; error: string; created_at: number; user_name: string }>(
+    `SELECT j.id, j.kind, j.model_key, j.prompt_original, j.prompt_final, j.error, j.created_at, u.name AS user_name
+     FROM jobs j JOIN users u ON u.id = j.user_id WHERE j.status = 'failed' AND j.error IS NOT NULL ORDER BY j.id DESC LIMIT 500`)
+  const rejections = failed.flatMap((j) => {
+    const hint = explainGoogleRejection(j.error)
+    return hint ? [{
+      id: j.id, kind: j.kind, modelKey: j.model_key, prompt: j.prompt_final ?? j.prompt_original, userName: j.user_name,
+      createdAt: j.created_at, code: hint.code, reasonAr: hint.ar, googleMessage: j.error.replace(/^safety: /, ''),
+    }] : []
+  }).slice(0, 100)
+  return c.json({ rejections, phrases: await db.all('SELECT id, phrase FROM google_risk_phrases ORDER BY id') })
+})
+
+admin.post('/google/phrases', async (c) => {
+  const { phrase } = await c.req.json<{ phrase: string }>()
+  const text = phrase?.trim()
+  if (!text || text.length > 120) return c.json({ error: 'Enter a word or phrase' }, 400)
+  await db.run('INSERT INTO google_risk_phrases (phrase, created_at) VALUES (?, ?) ON CONFLICT (phrase) DO NOTHING', text, Date.now())
+  await audit(c.get('user').id, 'policy.google_phrase_added', { phrase: text })
+  return c.json({ ok: true })
+})
+
+admin.delete('/google/phrases/:id', async (c) => {
+  const row = await db.get<{ phrase: string }>('SELECT phrase FROM google_risk_phrases WHERE id = ?', Number(c.req.param('id')))
+  await db.run('DELETE FROM google_risk_phrases WHERE id = ?', Number(c.req.param('id')))
+  await audit(c.get('user').id, 'policy.google_phrase_removed', { phrase: row?.phrase })
   return c.json({ ok: true })
 })
 
